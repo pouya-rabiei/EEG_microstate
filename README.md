@@ -71,8 +71,7 @@ project/
 - Pycrostates 
 - pingouin 
 - numpy, scipy, pandas  
-- seaborn, matplotlib  
-- statsmodels (FDR)  
+- seaborn, matplotlib
 - joblib  
 
 ---
@@ -81,9 +80,8 @@ project/
 
 ### 1. Preprocessing
 
-- EEG loaded in FIF format  
-- Bandpass filter (1–40 Hz)  
-- Average reference  
+- Preprocessed EEG data loaded in FIF format  
+- Bandpass filter (1–40 Hz) 
 - Resample to 125 Hz  
 - Extraction of GFP peaks  
 
