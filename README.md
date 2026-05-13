@@ -22,6 +22,19 @@ The pipeline performs:
 - Independent t-tests (frequentist & Bayesian BF10/BF01) with FDR correction 
 - Export of all metrics, maps, and visualizations
 
+## Cohorts
+
+The pipeline is structured to support multiple independent EEG cohorts, including:
+
+- `ABP`
+- `ABP-HC`
+- `Ext-HC`
+- `CBP`
+- `CBP-HC`
+- `Cap`
+- `Cap-HC`
+
+Each cohort has its own preprocessing and microstate derivative directory.
 ---
 
 ## Repository Structure
