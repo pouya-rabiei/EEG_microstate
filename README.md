@@ -26,13 +26,13 @@ The pipeline performs:
 
 The pipeline is structured to support multiple independent EEG cohorts, including:
 
-- `ABP`
-- `ABP-HC`
-- `Ext-HC`
-- `CBP`
-- `CBP-HC`
-- `Cap`
-- `Cap-HC`
+- `Acute back pain (ABP)`
+- `ABP matched healthy control (ABP-HC)`
+- `Exy=ternal HC (Ext-HC)`
+- `Chronic back pain (CBP)`
+- `CBP matched healthy control (CBP-HC)`
+- `Experimentally induced capsaicin pain (Cap)`
+- `Cap matched healthy control (Cap-HC)`
 
 Each cohort has its own preprocessing and microstate derivative directory.
 ---
