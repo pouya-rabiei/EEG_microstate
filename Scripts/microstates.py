@@ -205,23 +205,24 @@ among metrics, suggesting the most stable and reliable cluster solution.
 
 # %%
 # -------------- Subjcet-level microstate analysis -------------------
-matplotlib.use('Agg')  
+matplotlib.use("Agg")
+
 subject_clusters = []
 subject_optimal_k = []
 cluster_numbers = range(3, 9)
 
 process_stats = pd.read_csv(datapath / "process_stats_abphc.csv")
 
-# keep only good subjects: include subjects with 10 or fewer bad channels
+# Keep only good subjects: include subjects with 10 or fewer bad channels
 sub_ids = process_stats.loc[
     process_stats["n_bad_chans"] <= 10,
     "subject"
-].tolist()
+].astype(str).tolist()
 
 removed_subjects = process_stats.loc[
     process_stats["n_bad_chans"] > 10,
     "subject"
-].tolist()
+].astype(str).tolist()
 
 print(f"removed subjects (> 10 bad channels): {len(removed_subjects)} - {removed_subjects}")
 print(f"n of included subjects: {len(sub_ids)}")
@@ -233,30 +234,35 @@ for sub_id in sub_ids:
     print(f"\nProcessing {sub_id}")
 
     sub_report = Report(
-        verbose=False, 
-        subject=sub_id, 
+        verbose=False,
+        subject=sub_id,
         title=f"Microstate_report_{sub_id}"
     )
 
-    fname = opj(datapath / sub_id / f"{sub_id}_clean_raw.fif")
-    raw = mne.io.read_raw_fif(fname, preload=True)
+    fname = opj(datapath, sub_id, f"{sub_id}_clean_raw.fif")
+
+    raw = mne.io.read_raw_fif(fname, preload=True, verbose="ERROR")
     raw.pick_types(eeg=True)
     raw.filter(l_freq=None, h_freq=40)
     raw.resample(125)
 
     min_peak_distance = int(np.ceil(0.010 * raw.info["sfreq"]))
     min_peak_distance = max(1, min_peak_distance)
+
     gfp_peaks = extract_gfp_peaks(
         raw,
         min_peak_distance=min_peak_distance
     )
+
     X = gfp_peaks.get_data()
-    
-    # For computational efficiency, randomly select 1000 GFP peaks
+
+    # Randomly select 1000 GFP peaks
     n_peaks = X.shape[1]
     n_sel = min(1000, n_peaks)
+
     rng = np.random.default_rng(42)
     idx = rng.choice(n_peaks, size=n_sel, replace=False)
+
     X_sel = X[:, idx]
     gfp_sel = ChData(X_sel, raw.info)
 
@@ -264,34 +270,36 @@ for sub_id in sub_ids:
     results_per_k = []
 
     for k in cluster_numbers:
-        print(f" {k} cluster")
+        print(f" {k} clusters")
         run_results = []
 
         for seed in range(100):
             model = ModKMeans(
-                n_clusters=k, 
-                tol=1e-6, 
-                max_iter=1000, 
+                n_clusters=k,
+                tol=1e-6,
+                max_iter=1000,
                 random_state=seed
-                )
+            )
+
             model.fit(gfp_sel, n_jobs=1)
-            
-            centers = model.cluster_centers_
-            centers = centers.T
+
+            centers = model.cluster_centers_.T
 
             # Normalize topographies to unit norm
-            Xn = X_sel / np.linalg.norm(X_sel, axis=0, keepdims=True)
-            Cn = centers / np.linalg.norm(centers, axis=0, keepdims=True)
+            X_norm = np.linalg.norm(X_sel, axis=0, keepdims=True)
+            C_norm = np.linalg.norm(centers, axis=0, keepdims=True)
 
-            # Compute absolute spatial correlation
+            Xn = X_sel / np.maximum(X_norm, np.finfo(float).eps)
+            Cn = centers / np.maximum(C_norm, np.finfo(float).eps)
+
+            # Absolute spatial correlation
             corr_matrix = np.abs(Cn.T @ Xn)
 
-            # Assign each GFP map to the cluster with highest correlation
             labels = np.argmax(corr_matrix, axis=0)
             max_corr = corr_matrix[labels, np.arange(corr_matrix.shape[1])]
 
-            # Apply 0.5 correlation threshold (Cartool rule)
-            labels[max_corr < 0.5] = -1  # unassigned samples
+            # Apply 0.5 correlation threshold
+            labels[max_corr < 0.5] = -1
 
             cv_score, sigma2 = compute_cv_criterion(X_sel, centers, labels)
 
@@ -307,38 +315,28 @@ for sub_id in sub_ids:
                 "model": model
             })
 
-        # Select best seed by minimum CV
+        # Select best seed for this k using minimum CV
         run_df = pd.DataFrame(run_results)
         best_idx = run_df["CV"].idxmin()
         best_row = run_df.loc[best_idx]
         best_model = best_row["model"]
 
-        centers_best = best_model.cluster_centers_
-        centers_best = centers_best.T
-
-        np.save(
-            opj(sub_out / f"{sub_id}_best_centers.npy"), 
-            centers_best
-        )
-        np.savetxt(
-            opj(sub_out / f"{sub_id}_best_centers.csv"),
-            centers_best, delimiter=","
-        )
-
-        # Save map for this k
+        # Plot best-seed solution for this k
         fig_k = best_model.plot(sensors=False)
         fig_k.suptitle(f"{sub_id} | k={k}", fontsize=18)
-        fig_k.savefig(
-            opj(sub_out / f"{sub_id}_microstates_k{k}.svg"),
-            format="svg", 
-            dpi=900, 
-            bbox_inches="tight", 
-            transparent=True
-        )
-        plt.close(fig_k)
+
         sub_report.add_figure(fig_k, title=f"Microstates k={k}")
 
-        # Save best result for MetaCriterion
+        fig_k.savefig(
+            opj(sub_out, f"{sub_id}_microstates_k{k}.svg"),
+            format="svg",
+            dpi=900,
+            bbox_inches="tight",
+            transparent=True
+        )
+
+        plt.close(fig_k)
+
         results_per_k.append({
             "k": k,
             "CV": best_row["CV"],
@@ -350,70 +348,86 @@ for sub_id in sub_ids:
             "Davies-Bouldin": best_row["Davies-Bouldin"],
             "model": best_model
         })
-        subject_clusters.append(centers_best)
 
-    # After all k tested: select optimal k using MetaCriterion
+    # After all k tested for this subject: select optimal k using MetaCriterion
     sub_df = pd.DataFrame(results_per_k)
-    sub_meta_df = compute_meta_criterion(sub_df.drop(columns=["model"]))
+
+    sub_meta_df = compute_meta_criterion(
+        sub_df.drop(columns=["model"])
+    )
+
     sub_meta_df["model"] = [r["model"] for r in results_per_k]
-    
+
     sub_meta_df.to_csv(
-        opj(sub_out / f"{sub_id}_meta_criterion_results.csv"), 
+        opj(sub_out, f"{sub_id}_meta_criterion_results.csv"),
         index=False
     )
 
-    # Optimal k for subject
     best_k_idx = sub_meta_df["MetaCriterion"].idxmax()
     best_k_row = sub_meta_df.loc[best_k_idx]
 
     best_k = int(best_k_row["k"])
-    best_meta = float(best_k_row["MetaCriterion"])
-    best_sil = float(best_k_row["Silhouette"])
-    best_cal = float(best_k_row["Calinski-Harabasz"])
-    best_dunn = float(best_k_row["Dunn"])
-    best_db = float(best_k_row["Davies-Bouldin"])
+
+    best_model_optimal = best_k_row["model"]
+    centers_optimal = best_model_optimal.cluster_centers_.T
+
+    # Append only the optimal-k solution for this subject
+    subject_clusters.append(centers_optimal)
+
+    np.save(
+        opj(sub_out, f"{sub_id}_optimal_centers_k{best_k}.npy"),
+        centers_optimal
+    )
+
+    np.savetxt(
+        opj(sub_out, f"{sub_id}_optimal_centers_k{best_k}.csv"),
+        centers_optimal,
+        delimiter=","
+    )
 
     subject_optimal_k.append({
         "subject": sub_id,
         "optimal_k": best_k,
-        "MetaCriterion": best_meta,
+        "MetaCriterion": float(best_k_row["MetaCriterion"]),
         "CV": float(best_k_row["CV"]),
         "GEV": float(best_k_row["GEV"]),
-        "Silhouette": best_sil,
-        "Calinski-Harabasz": best_cal,
-        "Dunn": best_dunn,
-        "Davies-Bouldin": best_db
+        "Silhouette": float(best_k_row["Silhouette"]),
+        "Calinski-Harabasz": float(best_k_row["Calinski-Harabasz"]),
+        "Dunn": float(best_k_row["Dunn"]),
+        "Davies-Bouldin": float(best_k_row["Davies-Bouldin"])
     })
 
-    # Save subject report
+    # Save subject report inside the subject loop
     sub_report.save(
-        opj(sub_out / f"{sub_id}_microstate_report.html"),
-        overwrite=True, 
+        opj(sub_out, f"{sub_id}_microstate_report.html"),
+        overwrite=True,
         open_browser=False
     )
 
-# Save per-subject optimal results
+# Save per-subject optimal-k summary after all subjects
 optimal_df = pd.DataFrame(subject_optimal_k)
 optimal_df = optimal_df.sort_values(by="MetaCriterion", ascending=False)
+
 optimal_df.to_csv(
-    opj(derivpath / "subject_optimal_k_summary.csv"), 
+    opj(derivpath, "subject_optimal_k_summary.csv"),
     index=False
 )
 
-# Create group-level microstate data
+# Create group-level microstate data after all subjects
 group_cluster_centers = np.hstack(subject_clusters)
 group_data = ChData(group_cluster_centers, raw.info)
+
 print("Group-level GFP shape:", group_data.get_data().shape)
 
-# saving group data for future use
-np.save(opj(derivpath / "group_level_microstate_data.npy"),
-        group_data.get_data()
-)
-joblib.dump(
-    raw.info, 
-    opj(derivpath, "group_level_info.joblib")
+np.save(
+    opj(derivpath, "group_level_microstate_data.npy"),
+    group_data.get_data()
 )
 
+joblib.dump(
+    raw.info,
+    opj(derivpath, "group_level_info.joblib")
+)
 # %%
 # -------------- Group-level microstate analysis -------------------
 # #####################################
@@ -433,11 +447,17 @@ print("Group-level data shape:", group_data.get_data().shape)
 group_results = []
 cluster_numbers = range(3, 9)
 
-group_report = Report(verbose=False, 
-                      title="Group-level Microstate Report")
+group_report = Report(
+    verbose=False,
+    title="Group-level Microstate Report"
+)
+
+# Make sure group_data exists from subject-level selected maps
+X = group_data.get_data()
 
 for k in cluster_numbers:
     print(f"\n=== Group-level clustering: k={k} ===")
+
     run_results = []
 
     for seed in range(200):
@@ -447,26 +467,21 @@ for k in cluster_numbers:
             max_iter=1000,
             random_state=seed
         )
-        model.fit(group_data, n_jobs=4, verbose="ERROR")
 
-        X = group_data.get_data() if hasattr(group_data, "get_data") else group_data
-        centers = model.cluster_centers_
-        centers = centers.T
-            
-        # Save both binary and text formats
-        np.save(
-            opj(derivpath / f"group_microstates_k{k}.npy"), 
-            centers
+        model.fit(
+            group_data,
+            n_jobs=4,
+            verbose="ERROR"
         )
-        np.savetxt(
-            opj(derivpath / f"group_microstates_k{k}.csv"),
-            centers, 
-            delimiter=","
-        )
-                    
-        # Normalize columns to unit norm
-        Xn = X / np.linalg.norm(X, axis=0, keepdims=True)
-        Cn = centers / np.linalg.norm(centers, axis=0, keepdims=True)
+
+        centers = model.cluster_centers_.T
+
+        # Normalize maps safely
+        X_norm = np.linalg.norm(X, axis=0, keepdims=True)
+        C_norm = np.linalg.norm(centers, axis=0, keepdims=True)
+
+        Xn = X / np.maximum(X_norm, np.finfo(float).eps)
+        Cn = centers / np.maximum(C_norm, np.finfo(float).eps)
 
         # Compute absolute spatial correlation
         corr_matrix = np.abs(Cn.T @ Xn)
@@ -475,211 +490,284 @@ for k in cluster_numbers:
         labels = np.argmax(corr_matrix, axis=0)
         max_corr = corr_matrix[labels, np.arange(corr_matrix.shape[1])]
 
-        # Apply 0.5 correlation threshold (Cartool rule)
-        labels[max_corr < 0.5] = -1  # unassigned
+        # Apply 0.5 correlation threshold
+        labels[max_corr < 0.5] = -1
 
-        cv_score, sigma2 = compute_cv_criterion(X, centers, labels)
-
-        # Compute clustering metrics
-        sil = silhouette_score(model)
-        cal = calinski_harabasz_score(model)
-        dun = dunn_score(model)
-        db  = davies_bouldin_score(model)
-        gev = model.GEV_
+        cv_score, sigma2 = compute_cv_criterion(
+            X,
+            centers,
+            labels
+        )
 
         run_results.append({
-            "k": k, 
+            "k": k,
             "Seed": seed,
             "CV": cv_score,
             "Sigma2": sigma2,
-            "GEV": gev,
-            "Silhouette": sil,
-            "Calinski-Harabasz": cal,
-            "Dunn": dun,
-            "Davies-Bouldin": db,
+            "GEV": model.GEV_,
+            "Silhouette": silhouette_score(model),
+            "Calinski-Harabasz": calinski_harabasz_score(model),
+            "Dunn": dunn_score(model),
+            "Davies-Bouldin": davies_bouldin_score(model),
             "model": model
         })
-    
-    # For this k: choose best seed by minimum CV 
+
+    # -------------------------------------------------
+    # Select best seed for this k using minimum CV
+    # -------------------------------------------------
     run_df = pd.DataFrame(run_results)
+
     best_idx = run_df["CV"].idxmin()
     best_row = run_df.loc[best_idx]
     best_model = best_row["model"]
 
-    # Save centers only for the BEST seed of this k
-    centers_best = best_model.cluster_centers_
-    centers_best = centers_best.T
+    centers_best = best_model.cluster_centers_.T
 
+    # Save centers only for the best seed of this k
     np.save(
-        opj(derivpath, f"group_microstates_k{k}.npy"), 
+        opj(derivpath, f"group_microstates_k{k}.npy"),
         centers_best
     )
+
     np.savetxt(
         opj(derivpath, f"group_microstates_k{k}.csv"),
-        centers_best, 
+        centers_best,
         delimiter=","
     )
 
     # Save fitted best model for this k
     joblib.dump(
-        best_model, 
-        opj(derivpath / f"group_model_k{k}.joblib")
+        best_model,
+        opj(derivpath, f"group_model_k{k}.joblib")
     )
 
     # Save visualization for best model of this k
     fig_k = best_model.plot(sensors=False)
+
     fig_k.suptitle(
         f"Group microstates | k={k}",
         fontsize=20
     )
-    group_report.add_figure(fig_k, title=f"Group Microstates_{k}")
+
+    group_report.add_figure(
+        fig_k,
+        title=f"Group Microstates k={k}"
+    )
+
     fig_k.savefig(
-        opj(derivpath / f"group_microstates_{k}.svg"),
-        format="svg", 
-        dpi=900, 
-        bbox_inches="tight", 
+        opj(derivpath, f"group_microstates_k{k}.svg"),
+        format="svg",
+        dpi=900,
+        bbox_inches="tight",
         transparent=True
     )
+
     plt.close(fig_k)
 
-    # Store metrics for cross-k comparison (one row per k, best seed only)
+    # Store one row per k: best seed only
     group_results.append({
         "k": k,
-        "CV": best_row["CV"],
-        "Sigma2": best_row["Sigma2"],
-        "GEV": best_row["GEV"],
-        "Silhouette": best_row["Silhouette"],
-        "Calinski-Harabasz": best_row["Calinski-Harabasz"],
-        "Dunn": best_row["Dunn"],
-        "Davies-Bouldin": best_row["Davies-Bouldin"]
+        "Best_Seed": int(best_row["Seed"]),
+        "CV": float(best_row["CV"]),
+        "Sigma2": float(best_row["Sigma2"]),
+        "GEV": float(best_row["GEV"]),
+        "Silhouette": float(best_row["Silhouette"]),
+        "Calinski-Harabasz": float(best_row["Calinski-Harabasz"]),
+        "Dunn": float(best_row["Dunn"]),
+        "Davies-Bouldin": float(best_row["Davies-Bouldin"])
     })
-        
+
+
+# -------------------------------------------------
+# Group-level quality indices and MetaCriterion
+# -------------------------------------------------
 group_df = pd.DataFrame(group_results)
+
 group_meta_df = compute_meta_criterion(group_df)
+
+# Add inverted Davies-Bouldin for plotting/reporting
+group_meta_df["DB_inv"] = 1.0 / (
+    1.0 + group_meta_df["Davies-Bouldin"].astype(float)
+)
+
 group_meta_df.to_csv(
-    opj(derivpath / "group_microstate_quality_indices.csv"), 
+    opj(derivpath, "group_microstate_quality_indices.csv"),
     index=False
 )
 
-cluster_numbers = group_meta_df["k"].values
+print("\nGroup-level quality indices:")
+print(group_meta_df)
+
+
+# Plots of raw scores
+cluster_numbers_arr = group_meta_df["k"].values
 
 scores = {
     "CV": group_meta_df["CV"].values,
     "Silhouette": group_meta_df["Silhouette"].values,
     "Calinski-Harabasz": group_meta_df["Calinski-Harabasz"].values,
     "Dunn": group_meta_df["Dunn"].values,
-    "Davies-Bouldin": 1.0 / (1.0 + group_meta_df["Davies-Bouldin"].values),
+    "DB_inv": group_meta_df["DB_inv"].values,
     "MetaCriterion": group_meta_df["MetaCriterion"].values,
 }
 
-# Plots of raw scores
 n_metrics = len(scores)
 n_cols = 3
 n_rows = math.ceil(n_metrics / n_cols)
-f, ax = plt.subplots(n_rows, n_cols, sharex=True, figsize=(9, 6))
-ax = ax.flatten()
+
+fig_raw, axes = plt.subplots(
+    n_rows,
+    n_cols,
+    sharex=True,
+    figsize=(9, 6)
+)
+
+axes = axes.flatten()
 
 for i, (metric, values) in enumerate(scores.items()):
-    ax[i].bar(x=cluster_numbers, height=values)
-    ax[i].set_title(metric)
+    axes[i].bar(
+        x=cluster_numbers_arr,
+        height=values
+    )
+    axes[i].set_title(metric, fontsize=12)
+    axes[i].tick_params(axis="both", labelsize=10)
 
-for j in range(i + 1, len(ax)):
-    ax[j].axis("off")
-plt.text(
+for j in range(i + 1, len(axes)):
+    axes[j].axis("off")
+
+fig_raw.text(
     0.03,
     0.5,
     "Score",
-    horizontalalignment="center",
-    verticalalignment="center",
+    ha="center",
+    va="center",
     rotation=90,
-    fontdict=dict(size=16),
-    transform=f.transFigure,
+    fontsize=16
 )
-plt.text(
+
+fig_raw.text(
     0.5,
     0.03,
     "Number of clusters",
-    horizontalalignment="center",
-    verticalalignment="center",
-    fontdict=dict(size=16),
-    transform=f.transFigure,
+    ha="center",
+    va="center",
+    fontsize=16
 )
-group_report.add_figure(f, title="Group-level Raw clustering metrics")
-plt.savefig(
-    opj(derivpath / "group_raw_metrics.svg"),
-        dpi=900, 
-        bbox_inches="tight", 
-        transparent=True
-        )
-plt.close(f)
 
-# # Normalizing scores to unit norm for grouped bar plot
-normlized_scores = {}
-for metric, v in scores.items():
-    v = np.asarray(v, dtype=float)
+fig_raw.tight_layout(rect=[0.05, 0.05, 1, 1])
 
-    # Replace NaN/inf with 0 for plotting
-    v = np.nan_to_num(v, nan=0.0, posinf=0.0, neginf=0.0)
+group_report.add_figure(
+    fig_raw,
+    title="Group-level raw clustering metrics"
+)
 
-    # Normalize if non-zero
-    if np.all(v == 0):
-        normlized_scores[metric] = v
+fig_raw.savefig(
+    opj(derivpath, "group_raw_metrics.svg"),
+    format="svg",
+    dpi=900,
+    bbox_inches="tight",
+    transparent=True
+)
+
+plt.close(fig_raw)
+
+# Normalizing scores to unit norm for grouped bar plot
+normalized_scores = {}
+
+for metric, values in scores.items():
+    values = np.asarray(values, dtype=float)
+
+    values = np.nan_to_num(
+        values,
+        nan=0.0,
+        posinf=0.0,
+        neginf=0.0
+    )
+
+    if np.all(values == 0):
+        normalized_scores[metric] = values
     else:
-        normlized_scores[metric] = normalize(v.reshape(-1, 1), axis=0).ravel()
+        normalized_scores[metric] = normalize(
+            values.reshape(-1, 1),
+            axis=0
+        ).ravel()
 
-# Bar plot parameters
-barWidth = 0.18
-colors = [
-    "#4878D0", 
-    "#EE854A", 
-    "#6ACC64", 
-    "#D65F5F", 
-    "#956CB4"
-    ]
-
-metrics = list(normlized_scores.keys())
+metrics = list(normalized_scores.keys())
 n_metrics = len(metrics)
-bar_width = 0.15
-x = np.arange(len(cluster_numbers))
 
-plt.figure(figsize=(10, 6))
+bar_width = 0.13
+x = np.arange(len(cluster_numbers_arr))
+
+fig_norm, ax = plt.subplots(figsize=(10, 6))
+
 for i, metric in enumerate(metrics):
-    plt.bar(
+    ax.bar(
         x + i * bar_width,
-        normlized_scores[metric],
+        normalized_scores[metric],
         width=bar_width,
         label=metric
     )
 
-plt.xticks(
-    x + bar_width * (n_metrics - 1) / 2,
-    [str(k) for k in cluster_numbers],
+ax.set_xticks(
+    x + bar_width * (n_metrics - 1) / 2
+)
+
+ax.set_xticklabels(
+    [str(k) for k in cluster_numbers_arr],
     fontsize=16
 )
-plt.title("Group-level normalized clustering metrics and MetaCriterion", fontsize=20)
-plt.xlabel("Number of clusters", fontsize=18)
-plt.ylabel("Normalized score", fontsize=18)
-plt.tick_params(axis="both", labelsize=16)
-plt.legend(frameon=False, fontsize=16, ncol=2)
-plt.tight_layout()
 
-group_report.add_figure(plt.gcf(),
-                        title="Group-level Normalized metrics and MetaCriterion")
-plt.savefig(
-    opj(derivpath / "group_normalized_metrics.svg"),
-    dpi=900, 
-    bbox_inches="tight", 
+ax.set_title(
+    "Group-level normalized clustering metrics and MetaCriterion",
+    fontsize=20
+)
+
+ax.set_xlabel(
+    "Number of clusters",
+    fontsize=18
+)
+
+ax.set_ylabel(
+    "Normalized score",
+    fontsize=18
+)
+
+ax.tick_params(
+    axis="both",
+    labelsize=16
+)
+
+ax.legend(
+    frameon=False,
+    fontsize=16,
+    ncol=2
+)
+
+fig_norm.tight_layout()
+
+group_report.add_figure(
+    fig_norm,
+    title="Group-level normalized metrics and MetaCriterion"
+)
+
+fig_norm.savefig(
+    opj(derivpath, "group_normalized_metrics.svg"),
+    format="svg",
+    dpi=900,
+    bbox_inches="tight",
     transparent=True
-    )
-plt.close()
+)
 
+plt.close(fig_norm)
+
+# Save group-level report
 group_report.save(
-    opj(derivpath / "group_microstate_report.html"),
+    opj(derivpath, "group_microstate_report.html"),
     overwrite=True,
     open_browser=False
 )
 
-print(f"\nAll analyses Done successfully and saved to {derivpath}")
+print(f"\nGroup-level analysis completed successfully and saved to: {derivpath}")
 
 # %%
 # -------------- Microstate transition analysis for both groups -------------------
@@ -693,33 +781,33 @@ derivpath_abp = basepath / "derivatives" / "microstate_abp"
 derivpath_abphc = basepath / "derivatives" / "microstate_abphc"
 derivpath_exthc = basepath / "derivatives" / "microstate_exthc"
 
-derivpath_cbp = basepath / "derivatives" / "microstate_cbp"
-derivpath_cbphc = basepath / "derivatives" / "microstate_cbphc"
-
 derivpath_caps = basepath / "derivatives" / "microstate_caps"
 derivpath_capshc = basepath / "derivatives" / "microstate_capshc"
+
+derivpath_cbp = basepath / "derivatives" / "microstate_cbp"
+derivpath_cbphc = basepath / "derivatives" / "microstate_cbphc"
 
 # Paths to preprocessed data for all groups
 datapath_abp = basepath / "derivatives" / "preprocess_abp"
 datapath_abphc = basepath / "derivatives" / "preprocess_abphc"
 datapath_exthc = basepath / "derivatives" / "preprocess_exthc"
 
-datapath_cbp = basepath / "derivatives" / "preprocess_cbp"
-datapath_cbphc = basepath / "derivatives" / "preprocess_cbphc"
-
 datapath_caps = basepath / "derivatives" / "preprocess_caps"
 datapath_capshc = basepath / "derivatives" / "preprocess_capshc"
+
+datapath_cbp = basepath / "derivatives" / "preprocess_cbp"
+datapath_cbphc = basepath / "derivatives" / "preprocess_cbphc"
 
 # Load group-level microstate models (templates) for all groups
 model_abp  = joblib.load(opj(derivpath_abp, "group_model_k5.joblib"))
 model_abphc = joblib.load(opj(derivpath_abphc, "group_model_k5.joblib"))
 model_exthc = joblib.load(opj(derivpath_exthc, "group_model_k5.joblib"))
 
-model_cbp  = joblib.load(opj(derivpath_cbp, "group_model_k5.joblib"))
-model_cbphc = joblib.load(opj(derivpath_cbphc, "group_model_k5.joblib"))
-
 model_caps  = joblib.load(opj(derivpath_caps, "group_model_k5.joblib"))
 model_capshc = joblib.load(opj(derivpath_capshc, "group_model_k5.joblib"))
+
+model_cbp  = joblib.load(opj(derivpath_cbp, "group_model_k5.joblib"))
+model_cbphc = joblib.load(opj(derivpath_cbphc, "group_model_k5.joblib"))
 
 """
     ⚠ WARNING ⚠
@@ -737,10 +825,10 @@ group_comparison_report = Report(verbose=False,
 order_abp =            [ 2,  0,  1,  3,  4 ]
 order_abphc =          [ 3,  0,  1,  4,  2 ]
 order_exthc =          [ 4,  3,  2,  0,  1 ]
-order_cbp =            [ 3,  2,  0,  4,  1 ]
-order_cbphc =          [ 2,  0,  4,  1,  3 ]
 order_caps =           [ 1,  3,  0,  2,  4 ]
 order_capshc =         [ 4,  2,  0,  1,  3 ]
+order_cbp =            [ 3,  2,  0,  4,  1 ]
+order_cbphc =          [ 2,  0,  4,  1,  3 ]
 cluster_names_target = ["A","B","C","D","E"]
 microstates = cluster_names_target[:]
 
@@ -770,6 +858,22 @@ except Exception as e:
     print(f"[WARN] exthc reorder/rename failed: {e}")
     
 try:
+    model_caps.reorder_clusters(order=order_caps)
+    model_caps.rename_clusters(new_names=cluster_names_target)
+    joblib.dump(model_caps, opj(derivpath_caps, "group_model_k5_final.joblib"))
+    print("caps: applied reorder/rename = saved group_model_k5_final.joblib")
+except Exception as e:
+    print(f"[WARN] caps reorder/rename failed: {e}")
+    
+try:
+    model_capshc.reorder_clusters(order=order_capshc)
+    model_capshc.rename_clusters(new_names=cluster_names_target)
+    joblib.dump(model_capshc, opj(derivpath_capshc, "group_model_k5_final.joblib"))
+    print("capshc: applied reorder/rename = saved group_model_k5_final.joblib")
+except Exception as e:
+    print(f"[WARN] capshc reorder/rename failed: {e}")
+    
+try:
     model_cbp.reorder_clusters(order=order_cbp)
     model_cbp.rename_clusters(new_names=cluster_names_target)
     joblib.dump(model_cbp, opj(derivpath_cbp, "group_model_k5_final.joblib"))
@@ -785,32 +889,16 @@ try:
 except Exception as e:
     print(f"[WARN] cbphc reorder/rename failed: {e}")
     
-try:
-    model_caps.reorder_clusters(order=order_caps)
-    model_caps.rename_clusters(new_names=cluster_names_target)
-    joblib.dump(model_caps, opj(derivpath_caps, "group_model_k5_final.joblib"))
-    print("caps: applied reorder/rename = saved group_model_k5_final.joblib")
-except Exception as e:
-    print(f"[WARN] caps reorder/rename failed: {e}")
-    
-try:
-    model_capshc.reorder_clusters(order=order_capshc)
-    model_capshc.rename_clusters(new_names=cluster_names_target)
-    joblib.dump(model_capshc, opj(derivpath_capshc, "group_model_k5_final.joblib"))
-    print("capshc: applied reorder/rename = saved group_model_k5_final.joblib")
-except Exception as e:
-    print(f"[WARN] capshc reorder/rename failed: {e}")
-
 # Extract final cluster names (after potential renaming)
 cluster_names_abp  = list(getattr(model_abp,  "cluster_names", cluster_names_target))
 cluster_names_abphc = list(getattr(model_abphc, "cluster_names", cluster_names_target))
 cluster_names_exthc = list(getattr(model_exthc, "cluster_names", cluster_names_target))
 
-cluster_names_cbp  = list(getattr(model_cbp,  "cluster_names", cluster_names_target))
-cluster_names_cbphc = list(getattr(model_cbphc, "cluster_names", cluster_names_target))
-
 cluster_names_caps  = list(getattr(model_caps,  "cluster_names", cluster_names_target))
 cluster_names_capshc = list(getattr(model_capshc, "cluster_names", cluster_names_target))
+
+cluster_names_cbp  = list(getattr(model_cbp,  "cluster_names", cluster_names_target))
+cluster_names_cbphc = list(getattr(model_cbphc, "cluster_names", cluster_names_target))
 
 # Plot both templates separately
 fig_abp = model_abp.plot(sensors=False)
@@ -837,22 +925,6 @@ fig_exthc.savefig(out_svg_exthc, format="svg", dpi=900,
                 bbox_inches="tight", transparent=True)
 plt.close(fig_exthc)
 
-fig_cbp = model_cbp.plot(sensors=False)
-fig_cbp.suptitle("cbp group microstates (k=5, A-E)", fontsize=20)
-out_svg_cbp = opj(comparison_dir, "cbp_group_microstates_k5_labeled_A-E.svg")
-group_comparison_report.add_figure(fig_cbp, title="cbp Microstates k=5 Labeled")
-fig_cbp.savefig(out_svg_cbp, format="svg", dpi=900,
-                bbox_inches="tight", transparent=True)
-plt.close(fig_cbp)
-
-fig_cbphc = model_cbphc.plot(sensors=False)
-fig_cbphc.suptitle("cbphc group microstates (k=5, A-E)", fontsize=20)
-out_svg_cbphc = opj(comparison_dir, "cbphc_group_microstates_k5_labeled_A-E.svg")
-group_comparison_report.add_figure(fig_cbphc, title="cbphc Microstates k=5 Labeled")
-fig_cbphc.savefig(out_svg_cbphc, format="svg", dpi=900,
-                bbox_inches="tight", transparent=True)
-plt.close(fig_cbphc)
-
 fig_caps = model_caps.plot(sensors=False)
 fig_caps.suptitle("caps group microstates (k=5, A-E)", fontsize=20)
 out_svg_caps = opj(comparison_dir, "caps_group_microstates_k5_labeled_A-E.svg")
@@ -868,6 +940,22 @@ group_comparison_report.add_figure(fig_capshc, title="capshc Microstates k=5 Lab
 fig_capshc.savefig(out_svg_capshc, format="svg", dpi=900,
                 bbox_inches="tight", transparent=True)
 plt.close(fig_capshc)
+
+fig_cbp = model_cbp.plot(sensors=False)
+fig_cbp.suptitle("cbp group microstates (k=5, A-E)", fontsize=20)
+out_svg_cbp = opj(comparison_dir, "cbp_group_microstates_k5_labeled_A-E.svg")
+group_comparison_report.add_figure(fig_cbp, title="cbp Microstates k=5 Labeled")
+fig_cbp.savefig(out_svg_cbp, format="svg", dpi=900,
+                bbox_inches="tight", transparent=True)
+plt.close(fig_cbp)
+
+fig_cbphc = model_cbphc.plot(sensors=False)
+fig_cbphc.suptitle("cbphc group microstates (k=5, A-E)", fontsize=20)
+out_svg_cbphc = opj(comparison_dir, "cbphc_group_microstates_k5_labeled_A-E.svg")
+group_comparison_report.add_figure(fig_cbphc, title="cbphc Microstates k=5 Labeled")
+fig_cbphc.savefig(out_svg_cbphc, format="svg", dpi=900,
+                bbox_inches="tight", transparent=True)
+plt.close(fig_cbphc)
 
 # Segmentation hyperparameters
 SEG_KW = dict(
@@ -915,20 +1003,21 @@ maps_abp = {ms: [] for ms in microstates}
 maps_abphc = {ms: [] for ms in microstates}
 maps_exthc = {ms: [] for ms in microstates}
 
-maps_cbp = {ms: [] for ms in microstates}
-maps_cbphc = {ms: [] for ms in microstates}
-
 maps_caps = {ms: [] for ms in microstates}
 maps_capshc = {ms: [] for ms in microstates}
+
+maps_cbp = {ms: [] for ms in microstates}
+maps_cbphc = {ms: [] for ms in microstates}
 
 for group_name, datapath, derivpath_group, model_group, cluster_names in [
     ("ABP", datapath_abp, derivpath_abp, model_abp, cluster_names_abp),
     ("ABP-HC", datapath_abphc, derivpath_abphc, model_abphc, cluster_names_abphc),
     ("Ext-HC", datapath_exthc, derivpath_exthc, model_exthc, cluster_names_exthc),
-    ("CBP", datapath_cbp, derivpath_cbp, model_cbp, cluster_names_cbp),
-    ("CBP-HC", datapath_cbphc, derivpath_cbphc, model_cbphc, cluster_names_cbphc),
     ("Cap", datapath_caps, derivpath_caps, model_caps, cluster_names_caps),
     ("Cap-HC", datapath_capshc, derivpath_capshc, model_capshc, cluster_names_capshc),
+    ("CBP", datapath_cbp, derivpath_cbp, model_cbp, cluster_names_cbp),
+    ("CBP-HC", datapath_cbphc, derivpath_cbphc, model_cbphc, cluster_names_cbphc),
+
 ]:
     sub_ids = list_subjects_from_microstate_summary(
         datapath=datapath,
@@ -969,14 +1058,14 @@ for group_name, datapath, derivpath_group, model_group, cluster_names in [
                 maps_abphc[ms_name].append(topo)
             elif group_name == "Ext-HC":
                 maps_exthc[ms_name].append(topo)
-            elif group_name == "CBP":
-                maps_cbp[ms_name].append(topo)
-            elif group_name == "CBP-HC":
-                maps_cbphc[ms_name].append(topo)
             elif group_name == "Cap":
                 maps_caps[ms_name].append(topo)
             elif group_name == "Cap-HC":
                 maps_capshc[ms_name].append(topo)
+            elif group_name == "CBP":
+                maps_cbp[ms_name].append(topo)
+            elif group_name == "CBP-HC":
+                maps_cbphc[ms_name].append(topo)
         
         # Temporal metrics
         metrics = segmentation.compute_parameters()
@@ -1105,10 +1194,10 @@ maps_by_group = {
     "ABP": maps_abp,
     "ABP-HC": maps_abphc,
     "Ext-HC": maps_exthc,
-    "CBP": maps_cbp,
-    "CBP-HC": maps_cbphc,
     "Cap": maps_caps,
     "Cap-HC": maps_capshc,
+    "CBP": maps_cbp,
+    "CBP-HC": maps_cbphc,
 }
 
 # Convert lists to arrays
@@ -1203,9 +1292,10 @@ plt.close(fig)
 comparison_pairs = [
     ("ABP", "ABP-HC"),
     ("ABP", "Ext-HC"),
+    ("Cap", "Cap-HC"),
     ("CBP", "CBP-HC"),
-    ("CBP", "Ext-HC"),
-    ("Cap", "Cap-HC")
+    ("CBP", "Ext-HC")
+
 ]
 
 diff_by_pair = {}
