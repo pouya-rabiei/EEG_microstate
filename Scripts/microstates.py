@@ -17,6 +17,8 @@ from mne import Report
 from pycrostates.preprocessing import extract_gfp_peaks, resample
 from pycrostates.io import ChData
 from pycrostates.cluster import ModKMeans
+import pycrostates.cluster._base as _pcbase
+from scipy.signal import convolve2d
 
 from pycrostates.metrics import (
     silhouette_score,
@@ -32,23 +34,24 @@ import pingouin as pg
 # %%
 basepath = Path.cwd()  
 
-derivpath = basepath / "derivatives" / "microstate_abphc"
-derivpath.mkdir(parents=True, exist_ok=True)
+derivpath = basepath / "derivatives" / "microstate_cbphc"
+# derivpath.mkdir(parents=True, exist_ok=True)
 
 # Path to the preprocessed data
-datapath= basepath / "derivatives" / "preprocess_abphc"
+datapath= basepath / "derivatives" / "preprocess_cbphc"
 
 # %%
 # Inspect the subjcet in the datapath
 sub_ids = sorted(
     d.name for d in datapath.iterdir()
-    if d.is_dir() and d.name.startswith("sub-abphc")
+    if d.is_dir() and d.name.startswith("sub")
 )
 
 print(sub_ids)
 print(f"\nNumber of subjects found: {len(sub_ids)}")
 
 # %%
+# Helper functions (CV criterion, second derivative, ranking, MetaCriterion)
 def compute_cv_criterion(X, A, labels):
     """
     How well the cluster centroids explain the assigned EEG maps.
@@ -103,103 +106,132 @@ def compute_cv_criterion(X, A, labels):
     
     return cv, sigma2
 
-# %%
 def _second_derivative_discrete(values: np.ndarray) -> np.ndarray:
     """
-    Cartool-style second derivative on a 1D array of metric values.
+    Centered second finite difference of a 1D metric across k values.
 
-    values: array ordered by k (ascending).
-    Returns: array of same length with second derivative at each index.
+    values: array ordered by k in ascending order.
+    Boundary values are set to NaN because the centered second difference
+    is only defined for interior k values.
     """
+    values = np.asarray(values, dtype=float)
     n = len(values)
-    d2 = np.empty(n, dtype=float)
 
-    for i in range(n):
-        # clamp indices at the boundaries (Cartool's AtLeast/NoMore)
-        i_prev = max(0, i - 1)
-        i_next = min(n - 1, i + 1)
+    d2 = np.full(n, np.nan, dtype=float)
 
-        vm1 = values[i_prev]
-        v0  = values[i]
-        vp1 = values[i_next]
+    if n < 3:
+        return d2
 
-        d2[i] = vm1 + vp1 - 2.0 * v0
+    for i in range(1, n - 1):
+        d2[i] = values[i + 1] - 2.0 * values[i] + values[i - 1]
 
     return d2
 
-# %%
+def rank_metric_with_nan(values, higher_is_better=True):
+    values = np.asarray(values, dtype=float)
+    ranks = np.full(values.shape, np.nan, dtype=float)
+
+    valid = ~np.isnan(values)
+
+    if valid.sum() == 0:
+        return ranks
+
+    vals = values[valid]
+
+    if not higher_is_better:
+        vals = -vals
+
+    ranks[valid] = rankdata(vals, method="average")
+
+    return ranks
+
 def compute_meta_criterion(df):
     """
-Compute the MetaCriterion (Custo et al., 2017) combining multiple clustering metrics.
+    Modified rank-based MetaCriterion combining multiple clustering metrics.
 
-For each number of clusters (k), metric values are ranked across all k.
-The MetaCriterion is defined as:
+    For each candidate k, metric values are ranked across k values.
+    The MetaCriterion is defined as:
 
-    MetaCriterion(k) = IQM(ranks_k)** 2 / IQR(ranks_k)
-    
-Where:
-    IQM = Interquartile Mean of the metric ranks (central tendency)
-    IQR = Interquartile Range of the metric ranks (dispersion)
+        MetaCriterion(k) = IQM(ranks_k)^2 / IQR(ranks_k)
 
-A higher MetaCriterion indicates high overall performance and strong agreement
-among metrics, suggesting the most stable and reliable cluster solution.
+    Higher values indicate better overall clustering quality and stronger
+    agreement among metrics.
 
-   """
+    Note:
+    This is a Python-based modified MetaCriterion, not an exact reproduction
+    of Cartool's nine-criterion MetaCriterion.
+    """
+
     data = df.copy().sort_values("k").reset_index(drop=True)
 
     # Convert metrics to numeric safely
-    for col in ["Silhouette", "Calinski-Harabasz", "Dunn",
-                "Davies-Bouldin", "CV"]:
+    for col in ["Silhouette", "Calinski-Harabasz", "Dunn", "Davies-Bouldin", "CV"]:
         if col in data.columns:
             data[col] = pd.to_numeric(data[col], errors="coerce")
 
-    # Invert DB index = higher DB_inv is better
+    # Invert Davies-Bouldin so higher is better
     if "Davies-Bouldin" in data.columns:
         data["DB_inv"] = 1.0 / (1.0 + data["Davies-Bouldin"])
 
-    # Pouya: Second derivative of CV
+    # Centered second finite difference of CV
     if "CV" in data.columns and data["CV"].notna().any():
-        cv_vals = data["CV"].to_numpy()
-        data["CV_d2"] = _second_derivative_discrete(cv_vals)
+        data["CV_d2"] = _second_derivative_discrete(data["CV"].to_numpy())
     else:
         data["CV_d2"] = np.nan
 
-    # Select metrics to feed into MetaCriterion
-    metrics = []
-    for m in ["Silhouette", "Calinski-Harabasz", "Dunn", "DB_inv", "CV_d2"]:
-        if m in data.columns and data[m].notna().any():
-            metrics.append(m)
+    # Metrics included in the MetaCriterion
+    metric_direction = {
+        "Silhouette": True,
+        "Calinski-Harabasz": True,
+        "Dunn": True,
+        "DB_inv": True,
+        "CV_d2": True,
+    }
+
+    metrics = [
+        m for m in metric_direction
+        if m in data.columns and data[m].notna().any()
+    ]
 
     if len(metrics) == 0:
         raise ValueError("No valid metrics available for MetaCriterion.")
 
-    # Rank each metric across k (higher rank = better)
+    # Rank each metric across k, preserving NaNs
     ranks = np.vstack([
-        rankdata(data[m], method="average")
+        rank_metric_with_nan(
+            data[m].to_numpy(),
+            higher_is_better=metric_direction[m]
+        )
         for m in metrics
-    ]).T  # shape: (n_k, n_metrics)
+    ]).T
 
-    # Compute IQM and IQR of ranks (Custo et al., 2017)
-    iqm, iqr_vals = [], []
+    # Compute IQM and IQR of available ranks for each k
+    iqm_vals = []
+    iqr_vals = []
+
     for row in ranks:
+        row = row[~np.isnan(row)]
+
+        if len(row) == 0:
+            iqm_vals.append(np.nan)
+            iqr_vals.append(np.nan)
+            continue
+
         sorted_r = np.sort(row)
         q1, q3 = np.percentile(sorted_r, [25, 75])
 
         in_iqr = sorted_r[(sorted_r >= q1) & (sorted_r <= q3)]
-        iqm.append(np.mean(in_iqr))
 
-        iqr_vals.append(
-            iqr(sorted_r, rng=(25, 75), nan_policy="omit")
-        )
+        iqm_vals.append(np.mean(in_iqr))
+        iqr_vals.append(iqr(sorted_r, rng=(25, 75), nan_policy="omit"))
 
-    iqm = np.array(iqm)
-    iqr_vals = np.array(iqr_vals)
+    iqm_vals = np.asarray(iqm_vals)
+    iqr_vals = np.asarray(iqr_vals)
 
-    # Avoid division by zero in degenerate cases
+    # Avoid division by zero
     iqr_safe = np.where(iqr_vals == 0, np.nan, iqr_vals)
 
-    # Compute MetaCriterion exactly as defined
-    data["MetaCriterion"] = (iqm ** 2) / iqr_safe
+    data["MetaCriterion"] = (iqm_vals ** 2) / iqr_safe
 
     return data
 
@@ -210,8 +242,7 @@ matplotlib.use("Agg")
 subject_clusters = []
 subject_optimal_k = []
 cluster_numbers = range(3, 9)
-
-process_stats = pd.read_csv(datapath / "process_stats_abphc.csv")
+process_stats = pd.read_csv(datapath / "process_stats_caphc.csv")
 
 # Keep only good subjects: include subjects with 10 or fewer bad channels
 sub_ids = process_stats.loc[
@@ -242,7 +273,8 @@ for sub_id in sub_ids:
     fname = opj(datapath, sub_id, f"{sub_id}_clean_raw.fif")
 
     raw = mne.io.read_raw_fif(fname, preload=True, verbose="ERROR")
-    raw.pick_types(eeg=True)
+    # raw.pick_types(eeg=True)
+    raw.pick("eeg")
     raw.filter(l_freq=None, h_freq=40)
     raw.resample(125)
 
@@ -323,7 +355,7 @@ for sub_id in sub_ids:
 
         # Plot best-seed solution for this k
         fig_k = best_model.plot(sensors=False)
-        fig_k.suptitle(f"{sub_id} | k={k}", fontsize=18)
+        fig_k.suptitle(f"{sub_id} | k={k}", fontsize=20)
 
         sub_report.add_figure(fig_k, title=f"Microstates k={k}")
 
@@ -428,21 +460,22 @@ joblib.dump(
     raw.info,
     opj(derivpath, "group_level_info.joblib")
 )
+
 # %%
 # -------------- Group-level microstate analysis -------------------
-# #####################################
-example_id = sub_ids[0] 
-group_matrix = np.load(opj(derivpath, "group_level_microstate_data.npy"))
+# ######################################
+# example_id = sub_ids[0] 
+# group_matrix = np.load(opj(derivpath, "group_level_microstate_data.npy"))
 
-fname = opj(datapath, example_id, f"{example_id}_clean_raw.fif")
-raw = mne.io.read_raw_fif(fname, preload=False)
+# fname = opj(datapath, example_id, f"{example_id}_clean_raw.fif")
+# raw = mne.io.read_raw_fif(fname, preload=False)
 
-info = raw.info
+# info = raw.info
 
-# Rebuild ChData
-group_data = ChData(group_matrix, info)
-print("Group-level data shape:", group_data.get_data().shape)
-# #####################################
+# # Rebuild ChData
+# group_data = ChData(group_matrix, info)
+# print("Group-level data shape:", group_data.get_data().shape)
+# # ######################################
 
 group_results = []
 cluster_numbers = range(3, 9)
@@ -512,9 +545,7 @@ for k in cluster_numbers:
             "model": model
         })
 
-    # -------------------------------------------------
     # Select best seed for this k using minimum CV
-    # -------------------------------------------------
     run_df = pd.DataFrame(run_results)
 
     best_idx = run_df["CV"].idxmin()
@@ -577,18 +608,10 @@ for k in cluster_numbers:
         "Davies-Bouldin": float(best_row["Davies-Bouldin"])
     })
 
-
-# -------------------------------------------------
 # Group-level quality indices and MetaCriterion
-# -------------------------------------------------
 group_df = pd.DataFrame(group_results)
 
 group_meta_df = compute_meta_criterion(group_df)
-
-# Add inverted Davies-Bouldin for plotting/reporting
-group_meta_df["DB_inv"] = 1.0 / (
-    1.0 + group_meta_df["Davies-Bouldin"].astype(float)
-)
 
 group_meta_df.to_csv(
     opj(derivpath, "group_microstate_quality_indices.csv"),
@@ -602,16 +625,16 @@ print(group_meta_df)
 # Plots of raw scores
 cluster_numbers_arr = group_meta_df["k"].values
 
-scores = {
+raw_scores = {
     "CV": group_meta_df["CV"].values,
     "Silhouette": group_meta_df["Silhouette"].values,
     "Calinski-Harabasz": group_meta_df["Calinski-Harabasz"].values,
     "Dunn": group_meta_df["Dunn"].values,
-    "DB_inv": group_meta_df["DB_inv"].values,
+    "Davies-Bouldin": group_meta_df["Davies-Bouldin"].values,
     "MetaCriterion": group_meta_df["MetaCriterion"].values,
 }
 
-n_metrics = len(scores)
+n_metrics = len(raw_scores)
 n_cols = 3
 n_rows = math.ceil(n_metrics / n_cols)
 
@@ -624,7 +647,7 @@ fig_raw, axes = plt.subplots(
 
 axes = axes.flatten()
 
-for i, (metric, values) in enumerate(scores.items()):
+for i, (metric, values) in enumerate(raw_scores.items()):
     axes[i].bar(
         x=cluster_numbers_arr,
         height=values
@@ -674,7 +697,18 @@ plt.close(fig_raw)
 # Normalizing scores to unit norm for grouped bar plot
 normalized_scores = {}
 
-for metric, values in scores.items():
+# Normalized metrics: use DB_inv instead of raw Davies-Bouldin
+normalized_scores_input = {
+    "CV": group_meta_df["CV"].values,
+    "Silhouette": group_meta_df["Silhouette"].values,
+    "Calinski-Harabasz": group_meta_df["Calinski-Harabasz"].values,
+    "Dunn": group_meta_df["Dunn"].values,
+    "DB_inv": group_meta_df["DB_inv"].values,
+    "MetaCriterion": group_meta_df["MetaCriterion"].values,
+}
+
+for metric, values in normalized_scores_input.items():
+    
     values = np.asarray(values, dtype=float)
 
     values = np.nan_to_num(
@@ -691,6 +725,20 @@ for metric, values in scores.items():
             values.reshape(-1, 1),
             axis=0
         ).ravel()
+        
+# Save normalized scores to CSV
+normalized_scores_df = pd.DataFrame(
+    normalized_scores,
+    index=cluster_numbers_arr
+)
+
+normalized_scores_df.index.name = "k"
+normalized_scores_df = normalized_scores_df.reset_index()
+
+normalized_scores_df.to_csv(
+    opj(derivpath, "group_normalized_quality_indices.csv"),
+    index=False
+)
 
 metrics = list(normalized_scores.keys())
 n_metrics = len(metrics)
@@ -773,16 +821,15 @@ print(f"\nGroup-level analysis completed successfully and saved to: {derivpath}"
 # -------------- Microstate transition analysis for both groups -------------------
 matplotlib.use('Agg')  
 basepath = Path.cwd()  
-comparison_dir = basepath /  "derivatives" / "group_comparison"/ "microstate"                             
+comparison_dir = basepath /  "derivatives" / "group_comparison"/ "microstate_revised"                             
 comparison_dir.mkdir(parents=True, exist_ok=True)
 
 # Paths to group-level microstate models (templates) for both groups
 derivpath_abp = basepath / "derivatives" / "microstate_abp"
 derivpath_abphc = basepath / "derivatives" / "microstate_abphc"
-derivpath_exthc = basepath / "derivatives" / "microstate_exthc"
 
-derivpath_caps = basepath / "derivatives" / "microstate_caps"
-derivpath_capshc = basepath / "derivatives" / "microstate_capshc"
+derivpath_cap = basepath / "derivatives" / "microstate_cap"
+derivpath_caphc = basepath / "derivatives" / "microstate_caphc"
 
 derivpath_cbp = basepath / "derivatives" / "microstate_cbp"
 derivpath_cbphc = basepath / "derivatives" / "microstate_cbphc"
@@ -790,10 +837,9 @@ derivpath_cbphc = basepath / "derivatives" / "microstate_cbphc"
 # Paths to preprocessed data for all groups
 datapath_abp = basepath / "derivatives" / "preprocess_abp"
 datapath_abphc = basepath / "derivatives" / "preprocess_abphc"
-datapath_exthc = basepath / "derivatives" / "preprocess_exthc"
 
-datapath_caps = basepath / "derivatives" / "preprocess_caps"
-datapath_capshc = basepath / "derivatives" / "preprocess_capshc"
+datapath_cap = basepath / "derivatives" / "preprocess_cap"
+datapath_caphc = basepath / "derivatives" / "preprocess_caphc"
 
 datapath_cbp = basepath / "derivatives" / "preprocess_cbp"
 datapath_cbphc = basepath / "derivatives" / "preprocess_cbphc"
@@ -801,10 +847,9 @@ datapath_cbphc = basepath / "derivatives" / "preprocess_cbphc"
 # Load group-level microstate models (templates) for all groups
 model_abp  = joblib.load(opj(derivpath_abp, "group_model_k5.joblib"))
 model_abphc = joblib.load(opj(derivpath_abphc, "group_model_k5.joblib"))
-model_exthc = joblib.load(opj(derivpath_exthc, "group_model_k5.joblib"))
 
-model_caps  = joblib.load(opj(derivpath_caps, "group_model_k5.joblib"))
-model_capshc = joblib.load(opj(derivpath_capshc, "group_model_k5.joblib"))
+model_cap  = joblib.load(opj(derivpath_cap, "group_model_k5.joblib"))
+model_caphc = joblib.load(opj(derivpath_caphc, "group_model_k5.joblib"))
 
 model_cbp  = joblib.load(opj(derivpath_cbp, "group_model_k5.joblib"))
 model_cbphc = joblib.load(opj(derivpath_cbphc, "group_model_k5.joblib"))
@@ -822,13 +867,12 @@ model_cbphc = joblib.load(opj(derivpath_cbphc, "group_model_k5.joblib"))
 group_comparison_report = Report(verbose=False,
                                  title="Group Comparison Microstates")
 
-order_abp =            [ 2,  0,  1,  3,  4 ]
-order_abphc =          [ 3,  0,  1,  4,  2 ]
-order_exthc =          [ 4,  3,  2,  0,  1 ]
-order_caps =           [ 1,  3,  0,  2,  4 ]
-order_capshc =         [ 4,  2,  0,  1,  3 ]
-order_cbp =            [ 3,  2,  0,  4,  1 ]
-order_cbphc =          [ 2,  0,  4,  1,  3 ]
+order_abp =            [ 4,  1,  3,  0,  2 ]
+order_abphc =          [ 4,  2,  1,  3,  0 ]
+order_cap =            [ 1,  0,  2,  4,  3 ]
+order_caphc =          [ 2,  1,  0,  4,  3 ]
+order_cbp =            [ 1,  4,  2,  0,  3 ]
+order_cbphc =          [ 3,  1,  0,  4,  2 ]
 cluster_names_target = ["A","B","C","D","E"]
 microstates = cluster_names_target[:]
 
@@ -848,30 +892,22 @@ try:
     print("abphc: applied reorder/rename = saved group_model_k5_final.joblib")
 except Exception as e:
     print(f"[WARN] abphc reorder/rename failed: {e}")
+     
+try:
+    model_cap.reorder_clusters(order=order_cap)
+    model_cap.rename_clusters(new_names=cluster_names_target)
+    joblib.dump(model_cap, opj(derivpath_cap, "group_model_k5_final.joblib"))
+    print("cap: applied reorder/rename = saved group_model_k5_final.joblib")
+except Exception as e:
+    print(f"[WARN] cap reorder/rename failed: {e}")
     
 try:
-    model_exthc.reorder_clusters(order=order_exthc)
-    model_exthc.rename_clusters(new_names=cluster_names_target)
-    joblib.dump(model_exthc, opj(derivpath_exthc, "group_model_k5_final.joblib"))
-    print("exthc: applied reorder/rename = saved group_model_k5_final.joblib")
+    model_caphc.reorder_clusters(order=order_caphc)
+    model_caphc.rename_clusters(new_names=cluster_names_target)
+    joblib.dump(model_caphc, opj(derivpath_caphc, "group_model_k5_final.joblib"))
+    print("caphc: applied reorder/rename = saved group_model_k5_final.joblib")
 except Exception as e:
-    print(f"[WARN] exthc reorder/rename failed: {e}")
-    
-try:
-    model_caps.reorder_clusters(order=order_caps)
-    model_caps.rename_clusters(new_names=cluster_names_target)
-    joblib.dump(model_caps, opj(derivpath_caps, "group_model_k5_final.joblib"))
-    print("caps: applied reorder/rename = saved group_model_k5_final.joblib")
-except Exception as e:
-    print(f"[WARN] caps reorder/rename failed: {e}")
-    
-try:
-    model_capshc.reorder_clusters(order=order_capshc)
-    model_capshc.rename_clusters(new_names=cluster_names_target)
-    joblib.dump(model_capshc, opj(derivpath_capshc, "group_model_k5_final.joblib"))
-    print("capshc: applied reorder/rename = saved group_model_k5_final.joblib")
-except Exception as e:
-    print(f"[WARN] capshc reorder/rename failed: {e}")
+    print(f"[WARN] caphc reorder/rename failed: {e}")
     
 try:
     model_cbp.reorder_clusters(order=order_cbp)
@@ -892,10 +928,9 @@ except Exception as e:
 # Extract final cluster names (after potential renaming)
 cluster_names_abp  = list(getattr(model_abp,  "cluster_names", cluster_names_target))
 cluster_names_abphc = list(getattr(model_abphc, "cluster_names", cluster_names_target))
-cluster_names_exthc = list(getattr(model_exthc, "cluster_names", cluster_names_target))
 
-cluster_names_caps  = list(getattr(model_caps,  "cluster_names", cluster_names_target))
-cluster_names_capshc = list(getattr(model_capshc, "cluster_names", cluster_names_target))
+cluster_names_cap  = list(getattr(model_cap,  "cluster_names", cluster_names_target))
+cluster_names_caphc = list(getattr(model_caphc, "cluster_names", cluster_names_target))
 
 cluster_names_cbp  = list(getattr(model_cbp,  "cluster_names", cluster_names_target))
 cluster_names_cbphc = list(getattr(model_cbphc, "cluster_names", cluster_names_target))
@@ -917,29 +952,21 @@ fig_abphc.savefig(out_svg_abphc, format="svg", dpi=900,
                 bbox_inches="tight", transparent=True)
 plt.close(fig_abphc)
 
-fig_exthc = model_exthc.plot(sensors=False)
-fig_exthc.suptitle("exthc group microstates (k=5, A-E)", fontsize=20)
-out_svg_exthc = opj(comparison_dir, "exthc_group_microstates_k5_labeled_A-E.svg")
-group_comparison_report.add_figure(fig_exthc, title="exthc Microstates k=5 Labeled")
-fig_exthc.savefig(out_svg_exthc, format="svg", dpi=900,
+fig_cap = model_cap.plot(sensors=False)
+fig_cap.suptitle("cap group microstates (k=5, A-E)", fontsize=20)
+out_svg_cap = opj(comparison_dir, "cap_group_microstates_k5_labeled_A-E.svg")
+group_comparison_report.add_figure(fig_cap, title="cap Microstates k=5 Labeled")
+fig_cap.savefig(out_svg_cap, format="svg", dpi=900,
                 bbox_inches="tight", transparent=True)
-plt.close(fig_exthc)
+plt.close(fig_cap)
 
-fig_caps = model_caps.plot(sensors=False)
-fig_caps.suptitle("caps group microstates (k=5, A-E)", fontsize=20)
-out_svg_caps = opj(comparison_dir, "caps_group_microstates_k5_labeled_A-E.svg")
-group_comparison_report.add_figure(fig_caps, title="caps Microstates k=5 Labeled")
-fig_caps.savefig(out_svg_caps, format="svg", dpi=900,
+fig_caphc = model_caphc.plot(sensors=False)
+fig_caphc.suptitle("caphc group microstates (k=5, A-E)", fontsize=20)
+out_svg_caphc = opj(comparison_dir, "caphc_group_microstates_k5_labeled_A-E.svg")
+group_comparison_report.add_figure(fig_caphc, title="caphc Microstates k=5 Labeled")
+fig_caphc.savefig(out_svg_caphc, format="svg", dpi=900,
                 bbox_inches="tight", transparent=True)
-plt.close(fig_caps)
-
-fig_capshc = model_capshc.plot(sensors=False)
-fig_capshc.suptitle("capshc group microstates (k=5, A-E)", fontsize=20)
-out_svg_capshc = opj(comparison_dir, "capshc_group_microstates_k5_labeled_A-E.svg")
-group_comparison_report.add_figure(fig_capshc, title="capshc Microstates k=5 Labeled")
-fig_capshc.savefig(out_svg_capshc, format="svg", dpi=900,
-                bbox_inches="tight", transparent=True)
-plt.close(fig_capshc)
+plt.close(fig_caphc)
 
 fig_cbp = model_cbp.plot(sensors=False)
 fig_cbp.suptitle("cbp group microstates (k=5, A-E)", fontsize=20)
@@ -956,13 +983,6 @@ group_comparison_report.add_figure(fig_cbphc, title="cbphc Microstates k=5 Label
 fig_cbphc.savefig(out_svg_cbphc, format="svg", dpi=900,
                 bbox_inches="tight", transparent=True)
 plt.close(fig_cbphc)
-
-# Segmentation hyperparameters
-SEG_KW = dict(
-    factor=5,
-    half_window_size=3,
-    reject_edges=True,
-)
 
 def list_subjects_from_microstate_summary(datapath, derivpath_group):
     """
@@ -989,22 +1009,27 @@ def list_subjects_from_microstate_summary(datapath, derivpath_group):
 
     print(f"Subjects in preprocessing folder: {len(folder_subs)}")
     print(f"Subjects included from microstate summary: {len(valid_subs)}")
-    print(f"Skipped because not in microstate summary: {len(skipped_subs)}")
-    print(f"Skipped IDs: {skipped_subs}")
-
+    print(f"Subjects eXcluded from microstate summary: {len(skipped_subs)}")
+    
     return valid_subs
 
 # Backfitting for BOTH groups (use the correct model per group)
 all_long = []
 all_P = []
 
+# Segmentation hyperparameters
+SEG_KW = dict(
+    factor=5,
+    half_window_size=3,
+    reject_edges=True,
+)
+
 # containers for TANOVA maps
 maps_abp = {ms: [] for ms in microstates}
 maps_abphc = {ms: [] for ms in microstates}
-maps_exthc = {ms: [] for ms in microstates}
 
-maps_caps = {ms: [] for ms in microstates}
-maps_capshc = {ms: [] for ms in microstates}
+maps_cap = {ms: [] for ms in microstates}
+maps_caphc = {ms: [] for ms in microstates}
 
 maps_cbp = {ms: [] for ms in microstates}
 maps_cbphc = {ms: [] for ms in microstates}
@@ -1012,18 +1037,18 @@ maps_cbphc = {ms: [] for ms in microstates}
 for group_name, datapath, derivpath_group, model_group, cluster_names in [
     ("ABP", datapath_abp, derivpath_abp, model_abp, cluster_names_abp),
     ("ABP-HC", datapath_abphc, derivpath_abphc, model_abphc, cluster_names_abphc),
-    ("Ext-HC", datapath_exthc, derivpath_exthc, model_exthc, cluster_names_exthc),
-    ("Cap", datapath_caps, derivpath_caps, model_caps, cluster_names_caps),
-    ("Cap-HC", datapath_capshc, derivpath_capshc, model_capshc, cluster_names_capshc),
+    ("Cap", datapath_cap, derivpath_cap, model_cap, cluster_names_cap),
+    ("Cap-HC", datapath_caphc, derivpath_caphc, model_caphc, cluster_names_caphc),
     ("CBP", datapath_cbp, derivpath_cbp, model_cbp, cluster_names_cbp),
     ("CBP-HC", datapath_cbphc, derivpath_cbphc, model_cbphc, cluster_names_cbphc),
 
 ]:
+    print(f"\n=== Preparing backfitting: {group_name} ===")
     sub_ids = list_subjects_from_microstate_summary(
         datapath=datapath,
         derivpath_group=derivpath_group
     )
-    print(f"\n=== Backfitting {group_name}: n={len(sub_ids)} ===")
+    print(f"=== Backfitting {group_name}: n={len(sub_ids)} ===")
 
     temporal_all = []
     P_list       = []
@@ -1056,12 +1081,10 @@ for group_name, datapath, derivpath_group, model_group, cluster_names in [
                 maps_abp[ms_name].append(topo)
             elif group_name == "ABP-HC":
                 maps_abphc[ms_name].append(topo)
-            elif group_name == "Ext-HC":
-                maps_exthc[ms_name].append(topo)
             elif group_name == "Cap":
-                maps_caps[ms_name].append(topo)
+                maps_cap[ms_name].append(topo)
             elif group_name == "Cap-HC":
-                maps_capshc[ms_name].append(topo)
+                maps_caphc[ms_name].append(topo)
             elif group_name == "CBP":
                 maps_cbp[ms_name].append(topo)
             elif group_name == "CBP-HC":
@@ -1143,7 +1166,7 @@ for group_name, datapath, derivpath_group, model_group, cluster_names in [
     
 # %%
 # -------------- Save outputs + plot transition heatmaps -------------------
-group_order = ["ABP", "ABP-HC", "Ext-HC", "Cap", "Cap-HC", "CBP", "CBP-HC", ]
+group_order = ["ABP", "ABP-HC", "Cap", "Cap-HC", "CBP", "CBP-HC", ]
 
 if len(all_P) != len(group_order):
     raise ValueError(
@@ -1193,9 +1216,8 @@ for group_name, P in P_by_group.items():
 maps_by_group = {
     "ABP": maps_abp,
     "ABP-HC": maps_abphc,
-    "Ext-HC": maps_exthc,
-    "Cap": maps_caps,
-    "Cap-HC": maps_capshc,
+    "Cap": maps_cap,
+    "Cap-HC": maps_caphc,
     "CBP": maps_cbp,
     "CBP-HC": maps_cbphc,
 }
@@ -1291,11 +1313,8 @@ plt.close(fig)
 # Plot requested transition difference heatmaps between group and hc pairs
 comparison_pairs = [
     ("ABP", "ABP-HC"),
-    ("ABP", "Ext-HC"),
     ("Cap", "Cap-HC"),
     ("CBP", "CBP-HC"),
-    ("CBP", "Ext-HC")
-
 ]
 
 diff_by_pair = {}
@@ -1382,11 +1401,10 @@ plt.close(fig)
 # %%
 # --------------Plotting temporal metrics for both groups--------------
 # read tthe csv file
-comparison_dir = basepath / "derivatives" / "group_comparison" / "microstate"
 temporal_long_all = pd.read_csv(
     opj(comparison_dir, "compared_temporal_microstate_metrics_long_ALL.csv")
 )
-group_order = ["ABP", "ABP-HC", "Ext-HC", "Cap", "Cap-HC", "CBP", "CBP-HC", ]
+group_order = ["ABP", "ABP-HC", "Cap", "Cap-HC", "CBP", "CBP-HC", ]
 # Temporal boxplots
 metrics_to_plot = [
     "Mean Duration (ms)",
@@ -1399,7 +1417,6 @@ microstate_order = sorted(temporal_long_all["Microstate"].dropna().unique().toli
 palette = {
     "ABP":    '#c95a5a',
     "ABP-HC":  '#e89a9a',
-    "Ext-HC": "#2f2f2f",
     "Cap":   '#7b61c9',
     "Cap-HC": '#c6b7eb',
     "CBP":    '#4f8fc7',
@@ -1418,6 +1435,7 @@ for metric in metrics_to_plot:
         order=microstate_order,
         hue_order=group_order,
         palette=palette,
+        width=1.0,
         showfliers=False,
         notch=True,
         ax=ax
@@ -1471,18 +1489,18 @@ for metric in metrics_to_plot:
         transparent=True,
     )
 
-    # group_comparison_report.add_figure(
-    #     fig,
-    #     title=f"{metric} by group"
-    # )
+    group_comparison_report.add_figure(
+        fig,
+        title=f"{metric} by group"
+    )
 
     plt.close(fig)
 
-# group_comparison_report.save(
-#     opj(comparison_dir, "group_comparison_report.html"),
-#     overwrite=True,
-#     open_browser=False
-# )
+group_comparison_report.save(
+    opj(comparison_dir, "group_comparison_report.html"),
+    overwrite=True,
+    open_browser=False
+)
 
 # %%
 # -------------- Group  comparison analysis for A to E microstates' maps using TANOVA -------------------
@@ -1667,7 +1685,7 @@ tanova_df.to_csv(
 print("Saved TANOVA results to:", comparison_dir)
 
 # %%
-# -------------- Group comsparion analysis for transation using Bayesian t-test -------------------
+# -------------- Group comparison analysis for transaction using Bayesian t-test -------------------
 
 transition_results = []
 
@@ -1752,7 +1770,7 @@ print(transition_df)
 print("Saved transition comparison results.")
 
 # %%
-# -------------- Group comsparion analysis for metrics using Bayesian t-test -------------------
+# -------------- Group comparison analysis for metrics using Bayesian t-test -------------------
 all_results = []
 
 metrics_to_test = [
@@ -1874,6 +1892,3 @@ temporal_stats_df.to_csv(
 )
 print(temporal_stats_df)
 print("Saved temporal metric comparison results.")
-
-
-# %%
