@@ -1,153 +1,167 @@
 # EEG Microstate Analysis Pipeline
 
-This repository contains a **reproducible pipeline** for EEG microstate analysis, including preprocessing, individual- and group-level clustering, template alignment, backfitting, temporal–spatial metrics,  TANOVA-based topographic, and Bayesian statistic comparisons. The workflow is implemented in **Python using MNE-Python, Pycrostates, and pingouin**, and supports analysis across multiple cohorts.
+This repository contains a reproducible Python workflow for EEG preprocessing, microstate clustering, template alignment, backfitting, temporal and transition metrics, topographic comparisons, and group-level statistical analyses across pain cohorts and matched controls.
+
+The pipeline uses **MNE-Python**, **MNE-BIDS**, **PyPREP**, **ICLabel**, **Pycrostates**, **NeuroKit2**, **Pingouin**, and **statsmodels**.
 
 ---
 
-## Overview
-
-The pipeline performs:
-
-- EEG preprocessing (filtering, referencing, resampling)  
-- GFP peak extraction  
-- Microstate clustering with **ModKMeans**
-- Stability-based selection of optimal k using a **modified MetaCriterion** (Custo et al., 2017)  
-- Construction of group-level microstate templates  
-- Spatial alignment of cluster maps across groups (polarity-invariant)  
-- Subject-level backfitting using group templates  
-- Extraction of microstate temporal parameters  
-- Transition matrix computation  
-- Statistical group comparisons:
-- Topographic ANOVA (**TANOVA**) with FDR correction 
-- Independent t-tests (frequentist & Bayesian BF10/BF01) with FDR correction 
-- Export of all metrics, maps, and visualizations
-
 ## Cohorts
 
-The pipeline is structured to support multiple independent EEG cohorts, including:
+The workflow supports six groups:
 
-- `Acute back pain (ABP)`
-- `ABP matched healthy control (ABP-HC)`
-- `External healthy control (Ext-HC)`
-- `Chronic back pain (CBP)`
-- `CBP matched healthy control (CBP-HC)`
-- `Experimentally induced Capsaicin pain (Cap)`
-- `Cap matched healthy control (Cap-HC)`
+- `ABP`: acute back pain
+- `ABP-MC`: matched controls for ABP
+- `Cap`: experimentally induced capsaicin pain
+- `Cap-MC`: matched controls for Cap
+- `CBP`: chronic back pain
+- `CBP-MC`: matched controls for CBP
 
-Each cohort has its own preprocessing and microstate derivative directory.
+ABP, ABP-MC, CBP, and CBP-MC use group-specific templates. Cap and Cap-MC are backfitted using a shared pooled template.
+
+---
+
+## Workflow
+
+### 1. EEG preprocessing
+
+The preprocessing script:
+
+- loads EEG data using MNE-BIDS
+- removes non-EEG channels
+- crops recordings to a maximum of 5 minutes
+- applies notch and 1–100 Hz filtering
+- resamples data to 250 Hz
+- detects bad channels using PyPREP
+- applies average referencing
+- performs extended Infomax ICA
+- removes artifactual components identified by ICLabel
+- interpolates bad channels
+- saves cleaned continuous EEG
+
+For microstate analyses, subjects with more than 10 detected bad channels are excluded.
+
+### 2. Subject-level clustering
+
+For each included subject:
+
+- cleaned EEG is low-pass filtered at 40 Hz and resampled to 125 Hz
+- GFP peaks are extracted with a minimum distance of 10 ms
+- up to 1,000 GFP peaks are randomly selected
+- ModKMeans is fitted for `k = 3–8`
+- 100 random initializations are tested for each k
+- the best initialization is selected using maximum GEV
+- optimal k is identified from the knee of the GEV curve
+
+Saved clustering metrics include GEV, silhouette, Calinski–Harabasz, Dunn, and Davies–Bouldin scores.
+
+### 3. Group-level clustering
+
+Optimal subject-level maps are concatenated and clustered at the group level.
+
+For each k from 3 to 8:
+
+- 200 random initializations are tested
+- the model with the highest GEV is retained
+- group templates, fitted models, quality metrics, and figures are saved
+- group-level optimal k is estimated from the GEV knee
+
+### 4. Backfitting and metrics
+
+The aligned five-state templates are backfitted to continuous EEG using Pycrostates segmentation.
+
+The following subject-level metrics are extracted for each microstate:
+
+- mean duration
+- occurrence rate
+- time coverage
+- GEV
+- transition probabilities
+
+Subject-level topographies are also retained for topographic comparison.
+
+### 5. Statistical analyses
+
+The analysis includes:
+
+- pairwise comparisons between each pain group and its matched control
+- FDR correction for multiple testing
+- transition-probability comparisons
+- permutation-based TANOVA using Global Map Dissimilarity
+- mixed/repeated-measures analyses of temporal metrics
+- GEE models comparing pain-related differences across cohorts
+- OLS regressions testing associations with pain intensity
+
+---
+
+## Main Dependencies
+
+- Python ≥ 3.9
+- MNE-Python
+- MNE-BIDS
+- PyPREP
+- MNE-ICLabel
+- Pycrostates
+- NeuroKit2
+- NumPy, pandas, SciPy
+- scikit-learn
+- Pingouin
+- statsmodels
+- matplotlib, seaborn
+- joblib
+
 ---
 
 ## Repository Structure
 
 ```text
 project/
-│── data/
-│    ├── Preprocess/          # Cleaned EEG per subject
-│    └── group_data/          # Group-level cluster inputs
+├── raw_data_abp/
+├── raw_data_abphc/
+├── raw_data_cap/
+├── raw_data_caphc/
+├── raw_data_cbp/
+├── raw_data_cbphc/
 │
-│── code/
-│    ├── preprocessing.py
-│    ├── individual_clustering.py
-│    ├── group_clustering.py
-│    ├── backfitting.py
-│    ├── metrics_and_stats.py
-│    └── plotting.py
+├── preprocessing.py
+├── microstates.py
 │
-│── derivatives/
-│    ├── individual_reports/
-│    ├── group_microstates/
-│    ├── temporal_metrics/
-│    └── transition_matrices/
-│
-└── README.md
+└── derivatives/
+    ├── preprocess_abp/
+    ├── preprocess_abphc/
+    ├── preprocess_cap/
+    ├── preprocess_caphc/
+    ├── preprocess_cbp/
+    ├── preprocess_cbphc/
+    │
+    ├── microstate_abp/
+    ├── microstate_abphc/
+    ├── microstate_cap/
+    ├── microstate_caphc/
+    ├── microstate_cap_caphc_pooled/
+    ├── microstate_cbp/
+    ├── microstate_cbphc/
+    │
+    └── GROUP_COMPARISION/
+        ├── preprocessing_microstste/
+        ├── microstate/
+        └── microstate_new/
 ```
 
 ---
 
-## Main Dependencies
+## Main Outputs
 
-- Python ≥ 3.9  
-- MNE-Python  
-- Pycrostates 
-- pingouin 
-- numpy, scipy, pandas  
-- seaborn, matplotlib
-- joblib  
+- cleaned EEG files and preprocessing reports
+- preprocessing QC tables
+- subject- and group-level microstate maps
+- fitted ModKMeans models
+- optimal-k summaries and clustering metrics
+- labelled A–E group templates
+- subject-level segmentation figures
+- temporal microstate metrics
+- transition matrices and heatmaps
+- TANOVA and group-comparison tables
+- GEE and OLS as pain-intensity regression results
+-  SVG figures (dpi=600)
 
----
-
-## Processing Steps
-
-### 1. Preprocessing
-
-- Preprocessed EEG data loaded in FIF format  
-- Bandpass filter (1–40 Hz) 
-- Resample to 125 Hz  
-- Extraction of GFP peaks  
-
-### 2. Individual-level clustering
-
-For each subject and k = 2–8:
-
-- 100 random initializations  
-- Polarity-invariant ModKMeans  
-- Correlation-based assignment with **r ≥ 0.5** threshold  
-- Compute clustering metrics:
-  - CV criterion  
-  - GEV  
-  - Silhouette  
-  - Calinski–Harabasz  
-  - Dunn  
-  - Davies–Bouldin  
-
-### 3. Group-level clustering
-
-- Concatenate all individual cluster maps  
-- Run ModKMeans for each k with 100 seeds  
-- Select best seed by minimum CV  
-- Save group microstate maps (A–E) and metrics  
-
-### 5. Group-template alignment
-
-- Match templates by spatial correlation  
-- Reorder clusters and assign consistent labels: **A, B, C, D, E**  
-- Preserve polarity invariance (maps and their sign-inverted versions are equivalent)  
-
-### 6. Backfitting
-
-For each subject:
-
-- Segment continuous EEG using the aligned group template  
-- Extract temporal parameters per microstate:
-  - Mean duration  
-  - Occurrence rate  
-  - Time coverage  
-  - GEV  
-  - Mean correlation  
-- Save subject-level metrics and transitions  
-
-### 7. Statistical analyses
-
-For each microstate and metric:
-
-- **TANOVA**:
-- **Welch t-tests** (independent samples)  
-- **Cohen’s d** and 95% confidence intervals  
-- **Bayesian t-tests** (BF10, BF01)  
-
-  - Global Map Dissimilarity (GMD) between groups  
-  - Randomization test (5,000 permutations)  
-  - FDR-corrected p-values across microstates  
-
----
-
-## Outputs
-
-- Group microstate templates (A–E) as SVG/NumPy arrays  
-- Subject-level segmentation plots  
-- Temporal metrics (CSV) per subject and group  
-- Transition matrices saved as `.npz`  
-- Statistical tables:
-  - t, p, BF10, BF01, Cohen’s d, FDR-corrected p 
-  - TANOVA GMD, r, raw p, FDR-corrected p, significance flags  
-- High-resolution figures for publication  (900 dpi in .svg format)
