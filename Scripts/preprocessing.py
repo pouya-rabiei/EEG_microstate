@@ -175,7 +175,7 @@ for sub_id in sub_ids:
 
         ica_df['rejected'] = (
             ica_df['label'].isin(artifact_classes) &
-            (ica_df['probability'] > 0.70)
+            (ica_df['probability'] > 0.80)  # Based on DISCOVER-EEG
         )
 
         ica.exclude = ica_df.loc[ica_df['rejected'], 'component'].tolist()
