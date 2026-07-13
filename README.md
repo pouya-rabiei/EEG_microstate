@@ -36,6 +36,7 @@ The preprocessing script:
 - applies average referencing
 - performs extended Infomax ICA
 - removes artifactual components identified by ICLabel
+- annotate bad segments
 - interpolates bad channels
 - saves cleaned continuous EEG
 
