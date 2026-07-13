@@ -1214,7 +1214,7 @@ run_group_level_microstates(
 # %%
 # -------------- Microstate transition analysis for both groups -------------------
 basepath = Path.cwd()
-comparison_dir = basepath / "derivatives" / "MICROSTATE_COMPARISON_5K" 
+comparison_dir = basepath / "derivatives" / "MICROSTATE_COMPARISON" 
 comparison_dir.mkdir(parents=True, exist_ok=True)
 
 matplotlib.use("Agg")
