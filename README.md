@@ -64,7 +64,7 @@ For each k from 3 to 8:
 - 200 random initializations are tested
 - the model with the highest GEV is retained
 - group templates, fitted models, quality metrics, and figures are saved
-- group-level optimal k is estimated from the GEV knee
+- the optimal number of microstates was selected based on when the increase in GEV for one number of microstates (relative to the previous number of microstates) was <5%.
 
 ### 4. Backfitting and metrics
 
