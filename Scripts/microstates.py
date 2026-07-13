@@ -1,20 +1,32 @@
 # %%
+# Install in your environment if needed:
+!pip install pycrostates
+
 import re
 import os 
 import math
 import joblib
-import matplotlib
+import hashlib
+from joblib import Parallel, delayed
+import joblib.parallel
+import contextlib
+from tqdm.auto import tqdm
 from pathlib import Path
 from os.path import join as opj
 import pandas as pd
 import numpy as np
+
+import matplotlib
 import matplotlib.pyplot as plt
 from matplotlib.patches import Rectangle
+from matplotlib.colors import TwoSlopeNorm
+
 import seaborn as sns
+
 import mne
 from mne import Report
 
-from pycrostates.preprocessing import extract_gfp_peaks, resample
+from pycrostates.preprocessing import extract_gfp_peaks
 from pycrostates.io import ChData
 from pycrostates.cluster import ModKMeans
 
@@ -24,7 +36,6 @@ from pycrostates.metrics import (
     dunn_score,
     davies_bouldin_score,
 )
-import neurokit2 as nk
 
 from sklearn.preprocessing import normalize
 
@@ -36,967 +47,1250 @@ import statsmodels.formula.api as smf
 import statsmodels.api as sm
 from statsmodels.stats.multitest import multipletests
 
+# Keep console output focused on the group/subject progress bars.
+mne.set_log_level("ERROR")
 
 # %%
-basepath = Path.cwd()  
+def _fit_microstate_seed(ch_data, X_ref, k, seed):
+    """Fit one ModKMeans seed and compute its quality metrics. Module-level so joblib can pickle it for multiprocessing."""
+    model = ModKMeans(
+        n_clusters=k,
+        tol=1e-6,
+        max_iter=1000,
+        random_state=seed
+    )
 
-derivpath = basepath / "derivatives" / "microstate_cbp"
-derivpath.mkdir(parents=True, exist_ok=True)
+    model.fit(ch_data, n_jobs=1)
 
-# Path to the preprocessed data
-datapath= basepath / "derivatives" / "preprocess_cbp"
+    centers = model.cluster_centers_.T
 
-# %%
-# Inspect the subjcet in the datapath
-sub_ids = sorted(
-    d.name for d in datapath.iterdir()
-    if d.is_dir() and d.name.startswith("sub-cbp")
-)
+    X_norm = np.linalg.norm(X_ref, axis=0, keepdims=True)
+    C_norm = np.linalg.norm(centers, axis=0, keepdims=True)
 
-print(sub_ids)
-print(f"\nNumber of subjects found: {len(sub_ids)}")
+    Xn = X_ref / np.maximum(X_norm, np.finfo(float).eps)
+    Cn = centers / np.maximum(C_norm, np.finfo(float).eps)
 
+    corr_matrix = np.abs(Cn.T @ Xn)
 
-#%%
-# -------------- Subjcet-level microstate analysis -------------------
-matplotlib.use("Agg")
+    labels = np.argmax(corr_matrix, axis=0)
+    max_corr = corr_matrix[labels, np.arange(corr_matrix.shape[1])]
+    labels[max_corr < 0.5] = -1
 
-subject_clusters = []
-subject_optimal_k = []
-cluster_numbers = range(3, 9)
-process_stats = pd.read_csv(datapath / "process_stats_cbp_5s.csv")
+    return {
+        "Seed": seed,
+        "GEV": model.GEV_,
+        "Silhouette": silhouette_score(model),
+        "Calinski-Harabasz": calinski_harabasz_score(model),
+        "Dunn": dunn_score(model),
+        "Davies-Bouldin": davies_bouldin_score(model),
+        "model": model
+    }
 
-# Keep only good subjects: include subjects with 10 or fewer bad channels
-sub_ids = process_stats.loc[
-    process_stats["n_bad_chans"] <= 10,
-    "subject"
-].astype(str).tolist()
+@contextlib.contextmanager
+def tqdm_joblib(tqdm_object):
+    """Report joblib.Parallel completion progress into a tqdm bar (jobs finish out of order across workers, so this hooks joblib's completion callback rather than the dispatch generator)."""
+    class TqdmBatchCompletionCallback(joblib.parallel.BatchCompletionCallBack):
+        def __call__(self, *args, **kwargs):
+            tqdm_object.update(n=self.batch_size)
+            return super().__call__(*args, **kwargs)
 
-removed_subjects = process_stats.loc[
-    process_stats["n_bad_chans"] > 10,
-    "subject"
-].astype(str).tolist()
+    old_callback = joblib.parallel.BatchCompletionCallBack
+    joblib.parallel.BatchCompletionCallBack = TqdmBatchCompletionCallback
+    try:
+        yield tqdm_object
+    finally:
+        joblib.parallel.BatchCompletionCallBack = old_callback
+        tqdm_object.close()
 
-print(f"removed subjects (> 10 bad channels): {len(removed_subjects)} - {removed_subjects}")
-print(f"n of included subjects: {len(sub_ids)}")
+def select_k_by_gev_elbow(
+    gev_df,
+    k_col="k",
+    gev_col="GEV",
+    threshold=0.05,
+    mode="relative"
+):
+    """
+    Select the first k where the GEV improvement over the previous k
+    is smaller than the chosen threshold.
 
-for sub_id in sub_ids:
-    sub_out = derivpath / sub_id
-    sub_out.mkdir(parents=True, exist_ok=True)
+    Parameters
+    ----------
+    gev_df : pandas.DataFrame
+        Table containing at least k_col and gev_col.
+    k_col : str
+        Name of the column containing the number of clusters.
+    gev_col : str
+        Name of the column containing global explained variance.
+    threshold : float
+        Stopping threshold. Use 0.05 for a 5% rule.
+    mode : {"relative", "absolute"}
+        "relative": (GEV_k - GEV_k-1) / GEV_k-1 < threshold
+        "absolute": GEV_k - GEV_k-1 < threshold
 
-    print(f"\nProcessing {sub_id}")
+    Returns
+    -------
+    selected_k : int
+        First k satisfying the criterion. If no tested k satisfies it,
+        the largest tested k is selected.
+    selection_table : pandas.DataFrame
+        Per-k table with absolute and relative GEV increments and the
+        criterion decision.
+    """
 
-    sub_report = Report(
+    if mode not in {"relative", "absolute"}:
+        raise ValueError("mode must be either 'relative' or 'absolute'.")
+
+    required = {k_col, gev_col}
+    missing = required - set(gev_df.columns)
+    if missing:
+        raise KeyError(
+            f"Missing required columns for GEV elbow selection: {sorted(missing)}"
+        )
+
+    out = gev_df[[k_col, gev_col]].copy()
+    out[k_col] = pd.to_numeric(out[k_col], errors="coerce")
+    out[gev_col] = pd.to_numeric(out[gev_col], errors="coerce")
+    out = (
+        out.replace([np.inf, -np.inf], np.nan)
+        .dropna(subset=[k_col, gev_col])
+        .sort_values(k_col)
+        .drop_duplicates(subset=[k_col], keep="first")
+        .reset_index(drop=True)
+    )
+
+    if len(out) < 2:
+        raise ValueError(
+            f"At least two valid k values are required for GEV elbow selection; "
+            f"found {len(out)}."
+        )
+
+    out["GEV_previous"] = out[gev_col].shift(1)
+    out["GEV_delta_absolute"] = out[gev_col] - out["GEV_previous"]
+
+    out["GEV_delta_relative"] = np.where(
+        np.isclose(out["GEV_previous"], 0) | out["GEV_previous"].isna(),
+        np.nan,
+        out["GEV_delta_absolute"] / out["GEV_previous"],
+    )
+
+    criterion_col = (
+        "GEV_delta_relative"
+        if mode == "relative"
+        else "GEV_delta_absolute"
+    )
+
+    out["GEV_elbow_threshold"] = float(threshold)
+    out["GEV_elbow_mode"] = mode
+    out["below_threshold"] = out[criterion_col] < threshold
+    out.loc[out["GEV_previous"].isna(), "below_threshold"] = False
+
+    candidate_rows = out.loc[out["below_threshold"]].copy()
+
+    if candidate_rows.empty:
+        selected_k = int(out[k_col].max())
+        out["selected"] = out[k_col].astype(int) == selected_k
+        out["selection_method"] = (
+            f"max_k_no_{mode}_GEV_delta_below_{threshold:.3f}"
+        )
+    else:
+        selected_k = int(candidate_rows.iloc[0][k_col])
+        out["selected"] = out[k_col].astype(int) == selected_k
+        out["selection_method"] = (
+            f"first_k_with_{mode}_GEV_delta_below_{threshold:.3f}"
+        )
+
+    return selected_k, out
+
+def summarize_gev_elbow_selection(
+    selected_k,
+    selection_table,
+    k_col="k",
+    gev_col="GEV",
+):
+    """Create a one-row summary from the GEV elbow selection table."""
+
+    selected_rows = selection_table.loc[
+        selection_table[k_col].astype(int) == int(selected_k)
+    ]
+
+    if selected_rows.empty:
+        raise ValueError(
+            f"Selected k={selected_k} was not found in the selection table."
+        )
+
+    selected_row = selected_rows.iloc[0]
+
+    return {
+        "selected_k": int(selected_k),
+        "selection_method": str(selected_row["selection_method"]),
+        "elbow_found": bool(selected_row["below_threshold"]),
+        "GEV_elbow_threshold": float(selected_row["GEV_elbow_threshold"]),
+        "GEV_elbow_mode": str(selected_row["GEV_elbow_mode"]),
+        "selected_GEV": float(selected_row[gev_col]),
+        "selected_GEV_previous": (
+            float(selected_row["GEV_previous"])
+            if pd.notna(selected_row["GEV_previous"])
+            else np.nan
+        ),
+        "selected_GEV_delta_absolute": (
+            float(selected_row["GEV_delta_absolute"])
+            if pd.notna(selected_row["GEV_delta_absolute"])
+            else np.nan
+        ),
+        "selected_GEV_delta_relative": (
+            float(selected_row["GEV_delta_relative"])
+            if pd.notna(selected_row["GEV_delta_relative"])
+            else np.nan
+        ),
+        "minimum_tested_k": int(selection_table[k_col].min()),
+        "maximum_tested_k": int(selection_table[k_col].max()),
+        "n_valid_k": int(len(selection_table)),
+    }
+
+def plot_gev_selection(
+    selection_table,
+    selected_k,
+    selection_info,
+    output_dir,
+    prefix,
+    report=None,
+):
+    """Plot GEV and the GEV increment used for the 5% elbow criterion."""
+
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    work = selection_table.copy()
+    work["k"] = pd.to_numeric(work["k"], errors="coerce")
+    work["GEV"] = pd.to_numeric(work["GEV"], errors="coerce")
+    work = work.replace([np.inf, -np.inf], np.nan).dropna(subset=["k", "GEV"])
+    work = work.sort_values("k").reset_index(drop=True)
+
+    mode = selection_info["GEV_elbow_mode"]
+    threshold = float(selection_info["GEV_elbow_threshold"])
+    delta_col = "GEV_delta_relative" if mode == "relative" else "GEV_delta_absolute"
+    delta_label = (
+        "Relative ΔGEV"
+        if mode == "relative"
+        else "Absolute ΔGEV"
+    )
+
+    fig, axes = plt.subplots(
+        nrows=2,
+        ncols=1,
+        figsize=(9, 9),
+        sharex=True,
+        gridspec_kw={"height_ratios": [2, 1]},
+    )
+
+    ax_gev, ax_delta = axes
+
+    ax_gev.plot(
+        work["k"],
+        work["GEV"],
+        marker="o",
+        linewidth=2.5,
+        label="GEV",
+    )
+
+    selected_gev = float(
+        work.loc[work["k"].astype(int) == int(selected_k), "GEV"].iloc[0]
+    )
+
+    ax_gev.scatter(
+        [selected_k],
+        [selected_gev],
+        s=140,
+        zorder=5,
+        label=f"Selected k={selected_k}",
+    )
+
+    ax_gev.axvline(
+        selected_k,
+        linestyle="--",
+        linewidth=2,
+    )
+
+    ax_gev.set_ylabel("GEV", fontsize=14)
+    ax_gev.set_title(
+        f"{prefix.replace('_', ' ')}: GEV 5% elbow selection",
+        fontsize=18,
+        fontweight="bold",
+    )
+    ax_gev.tick_params(axis="both", labelsize=12)
+    ax_gev.grid(alpha=0.25)
+    ax_gev.legend(frameon=False, fontsize=11)
+
+    ax_delta.plot(
+        work["k"],
+        work[delta_col],
+        marker="o",
+        linewidth=2.2,
+        label=delta_label,
+    )
+
+    ax_delta.axhline(
+        threshold,
+        linestyle=":",
+        linewidth=2,
+        label=f"Threshold = {threshold:.2f}",
+    )
+
+    ax_delta.axvline(
+        selected_k,
+        linestyle="--",
+        linewidth=2,
+    )
+
+    ax_delta.set_xlabel("Number of clusters (k)", fontsize=18)
+    ax_delta.set_ylabel(delta_label, fontsize=18)
+    ax_delta.set_xticks(work["k"].astype(int))
+    ax_delta.tick_params(axis="both", labelsize=12)
+    ax_delta.grid(alpha=0.25)
+    ax_delta.legend(frameon=False, fontsize=14)
+
+    fig.tight_layout()
+
+    figure_path = output_dir / f"{prefix}_GEV_elbow_selection.svg"
+    fig.savefig(
+        figure_path,
+        format="svg",
+        dpi=600,
+        bbox_inches="tight",
+        transparent=True,
+    )
+
+    if report is not None:
+        report.add_figure(
+            fig,
+            title=f"{prefix}: GEV 5% elbow selection",
+        )
+
+    plt.close(fig)
+    return figure_path
+
+def compute_quality_scores(metrics_df, k_col="k"):
+    """
+    Add direction-aware min-max normalized clustering metrics and an
+    equal-weight composite score.
+
+    Higher values are better for GEV, Silhouette, Calinski-Harabasz, and Dunn.
+    Lower values are better for Davies-Bouldin, so it is reversed before
+    normalization.
+
+    Notes
+    -----
+    - Raw metrics are retained unchanged.
+    - Normalized metrics are in [0, 1] within the tested k range.
+    - This function does not choose k automatically; it only prepares the
+      evidence needed for manual inspection.
+    """
+    required = [
+        k_col,
+        "Silhouette",
+        "Calinski-Harabasz",
+        "Dunn",
+        "Davies-Bouldin",
+    ]
+    missing = [c for c in required if c not in metrics_df.columns]
+    if missing:
+        raise KeyError(f"Missing required clustering metrics: {missing}")
+
+    out = metrics_df.copy().sort_values(k_col).reset_index(drop=True)
+
+    def _minmax(values, higher_is_better=True):
+        values = pd.to_numeric(values, errors="coerce").to_numpy(dtype=float)
+        values[~np.isfinite(values)] = np.nan
+
+        if not higher_is_better:
+            values = -values
+
+        if np.all(np.isnan(values)):
+            return np.full(values.shape, np.nan, dtype=float)
+
+        vmin = np.nanmin(values)
+        vmax = np.nanmax(values)
+
+        if np.isclose(vmin, vmax):
+            # Equal performance across k carries no discriminatory information.
+            return np.full(values.shape, 0.5, dtype=float)
+
+        return (values - vmin) / (vmax - vmin)
+
+    out["Silhouette_norm"] = _minmax(out["Silhouette"], higher_is_better=True)
+    out["Calinski-Harabasz_norm"] = _minmax(
+        out["Calinski-Harabasz"], higher_is_better=True
+    )
+    out["Dunn_norm"] = _minmax(out["Dunn"], higher_is_better=True)
+    out["Davies-Bouldin_norm"] = _minmax(
+        out["Davies-Bouldin"], higher_is_better=False
+    )
+
+    normalized_cols = [
+        "Silhouette_norm",
+        "Calinski-Harabasz_norm",
+        "Dunn_norm",
+        "Davies-Bouldin_norm",
+    ]
+
+    return out, normalized_cols
+
+def save_quality_metric_outputs(metrics_df, output_dir, prefix, report=None):
+    """
+    Save raw metrics, normalized metrics/composite scores, and corresponding
+    figures. This function deliberately does not select an optimal k.
+    """
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    scored_df, normalized_cols = compute_quality_scores(metrics_df)
+
+    raw_cols = [
+        "k",
+        "Silhouette",
+        "Calinski-Harabasz",
+        "Dunn",
+        "Davies-Bouldin",
+    ]
+    extra_cols = [
+        c for c in ["best_seed", "Best_Seed"]
+        if c in scored_df.columns
+    ]
+
+    scored_df[raw_cols + extra_cols].to_csv(
+        output_dir / f"{prefix}_raw_quality_metrics.csv",
+        index=False,
+    )
+    scored_df.to_csv(
+        output_dir / f"{prefix}_normalized_quality_metrics.csv",
+        index=False,
+    )
+
+    # Raw metric plots: separate axes because the scales are not comparable.
+    raw_plot_metrics = [
+        "Silhouette",
+        "Calinski-Harabasz",
+        "Dunn",
+        "Davies-Bouldin",
+    ]
+    n_cols = 3
+    n_rows = math.ceil(len(raw_plot_metrics) / n_cols)
+    fig_raw, axes = plt.subplots(n_rows, n_cols, figsize=(13, 8), sharex=True)
+    axes = np.asarray(axes).reshape(-1)
+
+    for ax, metric in zip(axes, raw_plot_metrics):
+        ax.bar(scored_df["k"], scored_df[metric])
+        ax.set_title(metric, fontsize=18, fontweight="bold")
+        ax.set_xticks(scored_df["k"].astype(int))
+        ax.tick_params(axis="both", labelsize=14)
+        ax.grid(alpha=0.25)
+
+    for ax in axes[len(raw_plot_metrics):]:
+        ax.axis("off")
+
+    fig_raw.suptitle(
+        f"{prefix.replace('_', ' ')}: raw clustering metrics",
+        fontsize=18,
+        fontweight="bold",
+    )
+    fig_raw.supxlabel("Number of clusters (k)", fontsize=16)
+    fig_raw.supylabel("Raw metric value", fontsize=16)
+    fig_raw.tight_layout(rect=[0.03, 0.03, 1, 0.95])
+    fig_raw.savefig(
+        output_dir / f"{prefix}_raw_quality_metrics.svg",
+        format="svg",
+        dpi=600,
+        bbox_inches="tight",
+        transparent=True,
+    )
+    if report is not None:
+        report.add_figure(fig_raw, title=f"{prefix}: raw clustering metrics")
+    plt.close(fig_raw)
+
+    # Normalized metrics plus the composite score on a common scale.
+    normalized_plot_cols = normalized_cols
+
+    fig_norm, ax = plt.subplots(figsize=(12, 7))
+    bar_columns = normalized_plot_cols
+    x = np.arange(len(scored_df))
+    bar_width = 0.14
+
+    for i, col in enumerate(bar_columns):
+        offset = (i - (len(bar_columns) - 1) / 2) * bar_width
+        label = (col.replace("_norm", "").replace("_", " ").title())
+        ax.bar(
+            x + offset,
+            scored_df[col],
+            width=bar_width,
+            label=label,
+        )
+    ax.set_title(
+        f"{prefix.replace('_', ' ')}: normalized metrics",
+        fontsize=19,
+        fontweight="bold",
+    )
+    ax.set_xlabel("Number of clusters (k)", fontsize=18)
+    ax.set_ylabel("Normalized score (higher = better)", fontsize=18)
+    ax.set_xticks(x)
+    ax.set_xticklabels(scored_df["k"].astype(int))
+    ax.set_ylim(-0.05, 1.05)
+    ax.tick_params(axis="both", labelsize=13)
+    ax.grid(alpha=0.25)
+    ax.legend(frameon=False, fontsize=14, ncol=2)
+    fig_norm.tight_layout()
+    fig_norm.savefig(
+        output_dir / f"{prefix}_normalized_quality_metrics.svg",
+        format="svg",
+        dpi=600,
+        bbox_inches="tight",
+        transparent=True,
+    )
+    if report is not None:
+        report.add_figure(
+            fig_norm,
+            title=f"{prefix}: normalized metrics",
+        )
+    plt.close(fig_norm)
+
+    return scored_df
+
+def run_group_level_microstates(group_data, derivpath, group_name):
+    """
+    Run group-level clustering for one independent group or pooled dataset.
+
+    For every k=2,...,10:
+    - fit 200 seeds;
+    - select the best seed by maximum GEV;
+    - save all seed metrics;
+    - save the best model, centers, and topographic plot;
+    - save GEV selection plus raw and normalized quality metrics.
+
+    Group-level k is selected by the 5% GEV-elbow rule.
+    """
+    group = group_name
+    group_results = []
+    cluster_numbers = K_RANGE
+
+    group_report = Report(
         verbose=False,
-        subject=sub_id,
-        title=f"Microstate_report_{sub_id}"
+        title="Group-level Microstate Report"
     )
 
-    fname = opj(datapath, sub_id, f"{sub_id}_clean_raw.fif")
-
-    raw = mne.io.read_raw_fif(fname, preload=True, verbose="ERROR")
-    raw.pick("eeg")
-    raw.filter(l_freq=None, h_freq=40)
-    raw.resample(125)
-
-    min_peak_distance = int(np.ceil(0.010 * raw.info["sfreq"]))
-    min_peak_distance = max(1, min_peak_distance)
-
-    gfp_peaks = extract_gfp_peaks(
-        raw,
-        min_peak_distance=min_peak_distance
-    )
-
-    X = gfp_peaks.get_data()
-
-    # Randomly select 1000 GFP peaks
-    n_peaks = X.shape[1]
-    n_sel = min(1000, n_peaks)
-
-    rng = np.random.default_rng(42)
-    idx = rng.choice(n_peaks, size=n_sel, replace=False)
-
-    X_sel = X[:, idx]
-    gfp_sel = ChData(X_sel, raw.info)
-
-    results_per_k = []
+    X = group_data.get_data()
 
     for k in cluster_numbers:
-        print(f" {k} clusters")
-        run_results = []
 
-        for seed in range(100):
-            model = ModKMeans(
-                n_clusters=k,
-                tol=1e-6,
-                max_iter=1000,
-                random_state=seed
+        with tqdm_joblib(tqdm(total=200, desc=f"{group} k={k} seeds", leave=False)):
+            run_results = Parallel(n_jobs=6)(
+                delayed(_fit_microstate_seed)(group_data, X, k, seed)
+                for seed in range(200)
             )
 
-            model.fit(gfp_sel, n_jobs=1)
+        for r in run_results:
+            r["k"] = int(k)
 
-            centers = model.cluster_centers_.T
-
-            # Normalize topographies to unit norm
-            X_norm = np.linalg.norm(X_sel, axis=0, keepdims=True)
-            C_norm = np.linalg.norm(centers, axis=0, keepdims=True)
-
-            Xn = X_sel / np.maximum(X_norm, np.finfo(float).eps)
-            Cn = centers / np.maximum(C_norm, np.finfo(float).eps)
-
-            # Absolute spatial correlation
-            corr_matrix = np.abs(Cn.T @ Xn)
-
-            labels = np.argmax(corr_matrix, axis=0)
-            max_corr = corr_matrix[labels, np.arange(corr_matrix.shape[1])]
-
-            # Apply 0.5 correlation threshold
-            labels[max_corr < 0.5] = -1
-
-            run_results.append({
-                "Seed": seed,
-                "GEV": model.GEV_,
-                "Silhouette": silhouette_score(model),
-                "Calinski-Harabasz": calinski_harabasz_score(model),
-                "Dunn": dunn_score(model),
-                "Davies-Bouldin": davies_bouldin_score(model),
-                "model": model
-            })
-
-        # Select best seed for this k using maximum GEV
         run_df = pd.DataFrame(run_results)
+
+        # Save all 200 seed results for this k, excluding model objects.
+        run_df.drop(columns=["model"]).to_csv(
+            opj(derivpath, f"group_all_seed_results_k{k}.csv"),
+            index=False
+        )
+
+        # For each k, retain the best seed according to maximum GEV.
         best_idx = run_df["GEV"].idxmax()
         best_row = run_df.loc[best_idx]
         best_model = best_row["model"]
+        centers_best = best_model.cluster_centers_.T
 
-        # Plot best-seed solution for this k
+        np.save(
+            opj(derivpath, f"group_microstates_k{k}.npy"),
+            centers_best
+        )
+        np.savetxt(
+            opj(derivpath, f"group_microstates_k{k}.csv"),
+            centers_best,
+            delimiter="," 
+        )
+        joblib.dump(
+            best_model,
+            opj(derivpath, f"group_model_k{k}.joblib")
+        )
+
+        # Plot every group-level microstate solution from k=2 to k=8.
         fig_k = best_model.plot(sensors=False)
-        fig_k.suptitle(f"{sub_id} | k={k}", fontsize=20)
-
-        sub_report.add_figure(fig_k, title=f"Microstates k={k}")
-
+        fig_k.suptitle(
+            f"{group} group microstates | k={k} | best seed by max GEV",
+            fontsize=20
+        )
+        group_report.add_figure(fig_k, title=f"Group Microstates k={k}")
         fig_k.savefig(
-            opj(sub_out, f"{sub_id}_microstates_k{k}.svg"),
+            opj(derivpath, f"group_microstates_k{k}.svg"),
             format="svg",
             dpi=600,
             bbox_inches="tight",
             transparent=True
         )
-
         plt.close(fig_k)
 
-        results_per_k.append({
+        group_results.append({
             "k": int(k),
+            "Best_Seed": int(best_row["Seed"]),
             "GEV": float(best_row["GEV"]),
             "Silhouette": float(best_row["Silhouette"]),
             "Calinski-Harabasz": float(best_row["Calinski-Harabasz"]),
             "Dunn": float(best_row["Dunn"]),
-            "Davies-Bouldin": float(best_row["Davies-Bouldin"]),
-            "best_seed": int(best_row["Seed"]),
-            "model": best_model
+            "Davies-Bouldin": float(best_row["Davies-Bouldin"])
         })
 
-    # After all k tested for this subject: select optimal k using knee in GEV
-    sub_df = pd.DataFrame(results_per_k)
-    sub_df = sub_df.sort_values("k").reset_index(drop=True)
+    group_df = pd.DataFrame(group_results).sort_values("k").reset_index(drop=True)
 
-    k_values = pd.to_numeric(sub_df["k"], errors="coerce").to_numpy()
-    gev_values = pd.to_numeric(sub_df["GEV"], errors="coerce").to_numpy()
-
-    valid = ~np.isnan(k_values) & ~np.isnan(gev_values)
-    k_values_valid = k_values[valid]
-    gev_values_valid = gev_values[valid]
+    scored_group_df = save_quality_metric_outputs(
+        metrics_df=group_df,
+        output_dir=derivpath,
+        prefix="group",
+        report=group_report,
+    )
     
-    if len(gev_values_valid) < 6:
-        raise ValueError(
-        f"{sub_id} has only {len(gev_values_valid)} valid GEV values. "
-        "NeuroKit find_knee requires at least 6 values."
+    # Select the group maps based on the gev_elbow <5%
+    selected_group_k, group_selection_table = select_k_by_gev_elbow(
+        gev_df=group_df,
+        threshold=GEV_ELBOW_THRESHOLD,
+        mode=GEV_ELBOW_MODE,
     )
 
-    knee_k = nk.find_knee(
-        y=gev_values_valid,
-        x=k_values_valid,
-        S=1.0,
-        show=False,
-        verbose=True
+    group_selection_info = summarize_gev_elbow_selection(
+        selected_k=selected_group_k,
+        selection_table=group_selection_table,
     )
 
-    knee_k = int(knee_k)
+    pd.DataFrame([group_selection_info]).to_csv(
+        opj(derivpath, "group_GEV_elbow_selection_summary.csv"),
+        index=False,
+    )
 
-    print(f"  Optimal k by GEV knee: {knee_k}")
-    
-    # Select the row corresponding to the knee k
-    matching_rows = sub_df[sub_df["k"] == knee_k]
+    group_selection_table.to_csv(
+        opj(derivpath, "group_GEV_elbow_selection_table.csv"),
+        index=False,
+    )
 
-    if matching_rows.empty:
-        raise ValueError(
-            f"Detected knee k={knee_k}, but this k is not present in sub_df for {sub_id}. "
-            f"Available k values: {sub_df['k'].tolist()}"
+    plot_gev_selection(
+        selection_table=group_selection_table,
+        selected_k=selected_group_k,
+        selection_info=group_selection_info,
+        output_dir=derivpath,
+        prefix="group",
+        report=group_report,
+    )
+
+    if selected_group_k is not None:
+        selected_group_model = joblib.load(
+            opj(derivpath, f"group_model_k{selected_group_k}.joblib")
+        )
+        selected_group_centers = selected_group_model.cluster_centers_.T
+
+        np.save(
+            opj(
+                derivpath,
+                f"group_microstates_SELECTED_k{selected_group_k}.npy",
+            ),
+            selected_group_centers,
+        )
+        np.savetxt(
+            opj(
+                derivpath,
+                f"group_microstates_SELECTED_k{selected_group_k}.csv",
+            ),
+            selected_group_centers,
+            delimiter=",",
+        )
+        joblib.dump(
+            selected_group_model,
+            opj(
+                derivpath,
+                f"group_model_SELECTED_k{selected_group_k}.joblib",
+            ),
         )
 
-    best_k_row = matching_rows.iloc[0]
-    best_k = int(best_k_row["k"])
-    best_model_optimal = best_k_row["model"]
-
-    centers_optimal = best_model_optimal.cluster_centers_.T
-    
-    sub_quality_df = sub_df.drop(columns=["model"]).copy()
-
-    sub_quality_df.to_csv(
-        opj(sub_out, f"{sub_id}_quality_indices_best_seed_by_GEV.csv"),
-        index=False
-    )
-
-    # Append only the optimal-k solution for this subject
-    subject_clusters.append(centers_optimal)
-    
-    np.save(
-        opj(sub_out, f"{sub_id}_optimal_centers_k{best_k}.npy"),
-        centers_optimal
-    )
-
-    np.savetxt(
-        opj(sub_out, f"{sub_id}_optimal_centers_k{best_k}.csv"),
-        centers_optimal,
-        delimiter=","
-    )
-
-    subject_optimal_k.append({
-        "subject": sub_id,
-        "optimal_k": best_k,
-        "selection_method": "GEV_knee",
-        "GEV": float(best_k_row["GEV"]),
-        "Silhouette": float(best_k_row["Silhouette"]),
-        "Calinski-Harabasz": float(best_k_row["Calinski-Harabasz"]),
-        "Dunn": float(best_k_row["Dunn"]),
-        "Davies-Bouldin": float(best_k_row["Davies-Bouldin"]),
-        "best_seed": int(best_k_row["best_seed"]) if not pd.isna(best_k_row["best_seed"]) else np.nan
-    })
-
-    # Save subject report inside the subject loop
-    sub_report.save(
-        opj(sub_out, f"{sub_id}_microstate_report.html"),
+    group_report.save(
+        opj(derivpath, "group_microstate_report.html"),
         overwrite=True,
         open_browser=False
     )
 
-# Save per-subject optimal-k summary after all subjects
-optimal_df = pd.DataFrame(subject_optimal_k)
+    print(
+        f"\nGroup-level analysis completed. All k=2..10 solutions were saved to: "
+        f"{derivpath}"
+    )
 
-optimal_df = optimal_df.sort_values(
-    by=["optimal_k", "GEV"],
-    ascending=[True, False]
-)
-
-optimal_df.to_csv(
-    opj(derivpath, "subject_optimal_k_summary.csv"),
-    index=False
-)
-
-# Create group-level microstate data after all subjects
-group_cluster_centers = np.hstack(subject_clusters)
-group_data = ChData(group_cluster_centers, raw.info)
-
-print("Group-level GFP shape:", group_data.get_data().shape)
-
-np.save(
-    opj(derivpath, "group_level_microstate_data.npy"),
-    group_data.get_data()
-)
-
-joblib.dump(
-    raw.info,
-    opj(derivpath, "group_level_info.joblib")
-)
+    return {
+        "group": group_name,
+        "selected_k": selected_group_k,
+        "selection_info": group_selection_info,
+        "quality_table": scored_group_df,
+    }
+    
 
 # %%
-# -------------- Group-level microstate analysis -------------------
+K_RANGE = range(3, 9)
+GEV_ELBOW_THRESHOLD = 0.05
+GEV_ELBOW_MODE = "relative"  # "relative" or "absolute"
 
-# ######################################
-# example_id = sub_ids[0] 
-# group_matrix = np.load(opj(derivpath, "group_level_microstate_data.npy"))
+basepath = Path(__file__).resolve().parent
 
-# fname = opj(datapath, example_id, f"{example_id}_clean_raw.fif")
-# raw = mne.io.read_raw_fif(fname, preload=False)
+# cap= capsaicin pain, ncbp= non-chronic back pain, cbp= chronic back pain, mc= matched control
+group_list = [ "cap", "capmc", "ncbp", "ncbpmc", "cbp", "cbpmc" ]
+cap_groups = {"cap", "capmc"}
 
-# info = raw.info
+# Stores subject-level maps so the paired Cap and Cap-MC conditions can be pooled later.
+subject_maps_by_group = {}
+info_by_group = {}
 
-# # Rebuild ChData
-# group_data = ChData(group_matrix, info)
-# print("Group-level data shape:", group_data.get_data().shape)
-# ######################################
+# When False, subjects whose outputs already exist on disk are skipped
+# instead of being re-clustered from scratch.
+OVERWRITE = False
 
-group_results = []
-cluster_numbers = range(3, 9)
+# %%
+for group_idx, group in enumerate(group_list, start=1):
+    print(f"\nGroup {group_idx}/{len(group_list)}: {group}")
 
-group_report = Report(
-    verbose=False,
-    title="Group-level Microstate Report"
-)
+    derivpath = basepath / "derivatives" /  f"microstate_{group}"
+    derivpath.mkdir(parents=True, exist_ok=True)
 
-X = group_data.get_data()
+    # Path to the preprocessed data
+    datapath = basepath / "derivatives" / f"preprocess_{group}"
 
-for k in cluster_numbers:
-    print(f"\n=== Group-level clustering: k={k} ===")
+    # Inspect the subject in the datapath
+    sub_ids = sorted(
+        d.name for d in datapath.iterdir()
+        if d.is_dir() and d.name.startswith("sub-")
+    )
+    
+    # -------------- Subject-level microstate analysis -------------------
+    matplotlib.use("Agg")
 
-    run_results = []
+    subject_clusters = []
+    subject_optimal_k = []
+    cluster_numbers = K_RANGE
+    process_stats = pd.read_csv(datapath / f"process_stats_{group}.csv")
 
-    for seed in range(200):
-        model = ModKMeans(
-            n_clusters=k,
-            tol=1e-6,
-            max_iter=1000,
-            random_state=seed
+    # Keep only good subjects: include subjects with 10 or fewer bad channels extrcated from preprocessing steep
+    sub_ids = process_stats.loc[
+        process_stats["n_bad_chans"] <= 10,
+        "subject"
+    ].astype(str).tolist()
+
+    removed_subjects = process_stats.loc[
+        process_stats["n_bad_chans"] > 10,
+        "subject"
+    ].astype(str).tolist()
+
+    print(f"removed subjects (> 10 bad channels): {len(removed_subjects)} - {removed_subjects}")
+    print(f"Included subjects: {len(sub_ids)}")
+
+    # for sub_id in tqdm(sub_ids, desc=f"{group}: subject-level microstates"):
+    subject_pbar = tqdm(
+        sub_ids,
+        desc=f"{group}",
+        unit="subject",
+        dynamic_ncols=True,
+        leave=True
+    )
+    for subject_number, sub_id in enumerate(subject_pbar, start=1):
+
+        subject_pbar.set_postfix(
+            subject=sub_id,
+            k="-",
+            completed=f"{subject_number - 1}/{len(sub_ids)}"
         )
 
-        model.fit(
-            group_data,
-            n_jobs=4,
-            verbose="ERROR"
+        sub_out = derivpath / sub_id
+        sub_out.mkdir(parents=True, exist_ok=True)
+
+        fname = opj(datapath,  sub_id,  f"{sub_id}_clean_raw.fif")
+
+        quality_csv = sub_out / f"{sub_id}_normalized_quality_metrics.csv"
+        gev_selection_csv = sub_out / f"{sub_id}_GEV_elbow_selection_summary.csv"
+        expected_centers = [
+            sub_out / f"{sub_id}_microstates_k{k}.npy"
+            for k in cluster_numbers
+        ]
+        already_done = (
+            quality_csv.exists()
+            and gev_selection_csv.exists()
+            and all(p.exists() for p in expected_centers)
         )
 
-        centers = model.cluster_centers_.T
+        if already_done and not OVERWRITE:
 
-        # Normalize maps safely
-        # X: channels × maps
-        # centers: channels × clusters
-        X_norm = np.linalg.norm(X, axis=0, keepdims=True)
-        C_norm = np.linalg.norm(centers, axis=0, keepdims=True)
+            # Lightweight header-only read just to recover the processed
+            # channel info needed later for the group-level ChData object.
+            raw = mne.io.read_raw_fif(fname, preload=False, verbose="ERROR")
+            raw.drop_channels([ch for ch in raw.ch_names if ch not in mne.channels.make_standard_montage("standard_1020").ch_names])
+            raw.set_channel_types({ch: "eeg" for ch in raw.ch_names})
+            raw.set_montage("standard_1020")
+            raw.pick("eeg")
 
-        Xn = X / np.maximum(X_norm, np.finfo(float).eps)
-        Cn = centers / np.maximum(C_norm, np.finfo(float).eps)
+            sub_quality_df = pd.read_csv(quality_csv)
+            gev_selection_df = pd.read_csv(gev_selection_csv)
 
-        # Absolute spatial correlation between cluster centers and maps
-        corr_matrix = np.abs(Cn.T @ Xn)
+            if gev_selection_df.empty or pd.isna(
+                gev_selection_df.loc[0, "selected_k"]
+            ):
+                raise ValueError(
+                    f"{sub_id}: no valid GEV-elbow-selected k "
+                    "was saved."
+                )
 
-        # Assign each map to the cluster with highest correlation
-        labels = np.argmax(corr_matrix, axis=0)
-        max_corr = corr_matrix[labels, np.arange(corr_matrix.shape[1])]
+            best_k = int(gev_selection_df.loc[0, "selected_k"])
+            best_row = sub_quality_df.loc[
+                sub_quality_df["k"].astype(int) == best_k
+            ].iloc[0]
 
-        # Apply 0.5 spatial-correlation threshold
-        labels[max_corr < 0.5] = -1
+            centers_path = sub_out / f"{sub_id}_microstates_k{best_k}.npy"
+            centers_optimal = np.load(centers_path)
+            subject_clusters.append(centers_optimal)
 
-        run_results.append({
-            "k": int(k),
-            "Seed": int(seed),
-            "GEV": float(model.GEV_),
-            "Silhouette": float(silhouette_score(model)),
-            "Calinski-Harabasz": float(calinski_harabasz_score(model)),
-            "Dunn": float(dunn_score(model)),
-            "Davies-Bouldin": float(davies_bouldin_score(model)),
-            "model": model
+            subject_optimal_k.append({
+                "subject": sub_id,
+                "optimal_k": best_k,
+                "selection_method": str(gev_selection_df.loc[0, "selection_method"]),
+                "GEV": float(best_row["GEV"]),
+                "Silhouette": float(best_row["Silhouette"]),
+                "Calinski-Harabasz": float(best_row["Calinski-Harabasz"]),
+                "Dunn": float(best_row["Dunn"]),
+                "Davies-Bouldin": float(best_row["Davies-Bouldin"]),
+                "elbow_found": bool(gev_selection_df.loc[0, "elbow_found"]),
+                "GEV_elbow_threshold": float(gev_selection_df.loc[0, "GEV_elbow_threshold"]),
+                "GEV_elbow_mode": str(gev_selection_df.loc[0, "GEV_elbow_mode"]),
+                "GEV_delta_absolute": gev_selection_df.loc[0, "selected_GEV_delta_absolute"],
+                "GEV_delta_relative": gev_selection_df.loc[0, "selected_GEV_delta_relative"],
+                "best_seed": int(best_row["best_seed"])
+                    if not pd.isna(best_row["best_seed"]) else np.nan,
+            })
+
+            subject_pbar.set_postfix(
+                subject=sub_id,
+                k="skipped",
+                completed=f"{subject_number}/{len(sub_ids)}",
+                refresh=True,
+            )
+            continue
+
+        sub_report = Report(
+            verbose=False,
+            subject=sub_id,
+            title=f"Microstate_report_{sub_id}"
+        )
+        
+        raw = mne.io.read_raw_fif(fname, preload=False, verbose="ERROR")
+        raw.drop_channels([ch for ch in raw.ch_names if ch not in mne.channels.make_standard_montage("easycap-M1").ch_names])
+        raw.set_channel_types({ch: "eeg" for ch in raw.ch_names}) # DO this because some participants have all channels as misc
+        raw.set_montage("standard_1020")
+        raw.pick("eeg")
+        raw.filter(l_freq=None, h_freq=40, verbose="ERROR")
+        raw.resample(125, verbose="ERROR")
+
+        min_peak_distance = int(np.ceil(0.010 * raw.info["sfreq"]))
+        min_peak_distance = max(1, min_peak_distance)
+
+        gfp_peaks = extract_gfp_peaks(
+            raw,
+            min_peak_distance=min_peak_distance,
+            reject_by_annotation=True
+        )
+
+        X = gfp_peaks.get_data()
+
+        # Randomly select 1000 GFP peaks
+        n_peaks = X.shape[1]
+        n_sel = min(1000, n_peaks)
+
+        rng = np.random.default_rng(42)
+        idx = rng.choice(n_peaks, size=n_sel, replace=False)
+
+        X_sel = X[:, idx]
+        gfp_sel = ChData(X_sel, raw.info)
+
+        results_per_k = []
+
+        # for k in tqdm(cluster_numbers, desc=f"{sub_id} k-values", leave=False):
+        for k in cluster_numbers:
+            subject_pbar.set_postfix(
+                subject=sub_id,
+                k=k,
+                completed=f"{subject_number - 1}/{len(sub_ids)}",
+                refresh=True,
+            )
+
+            run_results = Parallel(n_jobs=6)(
+                delayed(_fit_microstate_seed)(gfp_sel, X_sel, k, seed)
+                for seed in range(100)
+                )
+
+            # Select best seed for this k using maximum GEV
+            run_df = pd.DataFrame(run_results)
+            best_idx = run_df["GEV"].idxmax()
+            best_row = run_df.loc[best_idx]
+            best_model = best_row["model"]
+            centers_k = best_model.cluster_centers_.T
+
+            # Save all 100 seed-level metrics for this subject and k.
+            run_df.drop(columns=["model"]).to_csv(
+                opj(sub_out, f"{sub_id}_all_seed_results_k{k}.csv"),
+                index=False
+            )
+
+            # Save the best-seed model and maps for every k=2,...,10.
+            np.save(
+                opj(sub_out, f"{sub_id}_microstates_k{k}.npy"),
+                centers_k
+            )
+            np.savetxt(
+                opj(sub_out, f"{sub_id}_microstates_k{k}.csv"),
+                centers_k,
+                delimiter=","
+            )
+            joblib.dump(
+                best_model,
+                opj(sub_out, f"{sub_id}_model_k{k}.joblib")
+            )
+
+            # Plot best-seed solution for this k
+            fig_k = best_model.plot(sensors=False)
+            fig_k.suptitle(f"{sub_id} | k={k}", fontsize=20)
+
+            sub_report.add_figure(fig_k, title=f"Microstates k={k}")
+
+            fig_k.savefig(
+                opj(sub_out, f"{sub_id}_microstates_k{k}.svg"),
+                format="svg",
+                dpi=600,
+                bbox_inches="tight",
+                transparent=True
+            )
+
+            plt.close(fig_k)
+
+            results_per_k.append({
+                "k": int(k),
+                "GEV": float(best_row["GEV"]),
+                "Silhouette": float(best_row["Silhouette"]),
+                "Calinski-Harabasz": float(best_row["Calinski-Harabasz"]),
+                "Dunn": float(best_row["Dunn"]),
+                "Davies-Bouldin": float(best_row["Davies-Bouldin"]),
+                "best_seed": int(best_row["Seed"]),
+                "model": best_model
+            })
+        
+        # After all k values have been tested, save raw and normalized
+        # quality metrics, then select the subject-specific k using
+        # the GEV 5% elbow rule.
+        sub_df = pd.DataFrame(results_per_k)
+        sub_df = sub_df.sort_values("k").reset_index(drop=True)
+        sub_metrics_df = sub_df.drop(columns=["model"]).copy()
+
+        scored_sub_df = save_quality_metric_outputs(
+            metrics_df=sub_metrics_df,
+            output_dir=sub_out,
+            prefix=sub_id,
+            report=sub_report,
+        )
+
+        best_k, gev_selection_table = select_k_by_gev_elbow(
+            gev_df=sub_metrics_df,
+            threshold=GEV_ELBOW_THRESHOLD,
+            mode=GEV_ELBOW_MODE,
+        )
+
+        gev_selection_info = summarize_gev_elbow_selection(
+            selected_k=best_k,
+            selection_table=gev_selection_table,
+        )
+
+        pd.DataFrame([gev_selection_info]).to_csv(
+            opj(sub_out, f"{sub_id}_GEV_elbow_selection_summary.csv"),
+            index=False,
+        )
+
+        gev_selection_table.to_csv(
+            opj(sub_out, f"{sub_id}_GEV_elbow_selection_table.csv"),
+            index=False,
+        )
+
+        plot_gev_selection(
+            selection_table=gev_selection_table,
+            selected_k=best_k,
+            selection_info=gev_selection_info,
+            output_dir=sub_out,
+            prefix=sub_id,
+            report=sub_report,
+        )
+
+        if best_k is None:
+            subject_optimal_k.append({
+                "subject": sub_id,
+                "optimal_k": np.nan,
+                "selection_method": "no_GEV_elbow_solution",
+                "GEV": np.nan,
+                "Silhouette": np.nan,
+                "Calinski-Harabasz": np.nan,
+                "Dunn": np.nan,
+                "Davies-Bouldin": np.nan,
+                "elbow_found": False,
+                "GEV_elbow_threshold": GEV_ELBOW_THRESHOLD,
+                "GEV_elbow_mode": GEV_ELBOW_MODE,
+                "GEV_delta_absolute": np.nan,
+                "GEV_delta_relative": np.nan,
+                "best_seed": np.nan,
+            })
+
+            subject_pbar.set_postfix(
+                subject=sub_id,
+                k="no solution",
+                completed=f"{subject_number}/{len(sub_ids)}",
+                refresh=True,
+            )
+            continue
+        
+        best_k_row = scored_sub_df.loc[
+            scored_sub_df["k"].astype(int) == int(best_k)
+        ].iloc[0]
+
+        best_model_optimal = sub_df.loc[sub_df["k"] == best_k, "model"].iloc[0]
+        centers_optimal = best_model_optimal.cluster_centers_.T
+        subject_clusters.append(centers_optimal)
+
+        # Save an explicit optimal-k alias, while retaining every k=2,...,10 output.
+        np.save(
+            opj(sub_out, f"{sub_id}_optimal_centers_k{best_k}.npy"),
+            centers_optimal,
+        )
+        np.savetxt(
+            opj(sub_out, f"{sub_id}_optimal_centers_k{best_k}.csv"),
+            centers_optimal,
+            delimiter=",",
+        )
+        joblib.dump(
+            best_model_optimal,
+            opj(sub_out, f"{sub_id}_optimal_model_k{best_k}.joblib"),
+        )
+
+        subject_optimal_k.append({
+            "subject": sub_id,
+            "optimal_k": best_k,
+            "selection_method": gev_selection_info["selection_method"],
+            "GEV": float(best_k_row["GEV"]),
+            "Silhouette": float(best_k_row["Silhouette"]),
+            "Calinski-Harabasz": float(best_k_row["Calinski-Harabasz"]),
+            "Dunn": float(best_k_row["Dunn"]),
+            "Davies-Bouldin": float(best_k_row["Davies-Bouldin"]),
+            "elbow_found": bool(gev_selection_info["elbow_found"]),
+            "GEV_elbow_threshold": float(gev_selection_info["GEV_elbow_threshold"]),
+            "GEV_elbow_mode": str(gev_selection_info["GEV_elbow_mode"]),
+            "GEV_delta_absolute": gev_selection_info["selected_GEV_delta_absolute"],
+            "GEV_delta_relative": gev_selection_info["selected_GEV_delta_relative"],
+            "best_seed": int(best_k_row["best_seed"])
+                if not pd.isna(best_k_row["best_seed"]) else np.nan,
         })
 
-    # Select best seed for this k using maximum GEV
-    run_df = pd.DataFrame(run_results)
+        # Save subject report inside the subject loop
+        sub_report.save(
+            opj(sub_out, f"{sub_id}_microstate_report.html"),
+            overwrite=True,
+            open_browser=False
+        )
 
-    # Save all seed results for this k, excluding the model object
-    run_df.drop(columns=["model"]).to_csv(
-        opj(derivpath, f"group_all_seed_results_k{k}.csv"),
+        subject_pbar.set_postfix(
+            subject=sub_id,
+            k="done",
+            completed=f"{subject_number}/{len(sub_ids)}",
+            refresh=True,
+        )
+
+    # Save per-subject optimal-k summary after all subjects
+    optimal_df = pd.DataFrame(subject_optimal_k)
+
+    optimal_df = optimal_df.sort_values(
+        by=["optimal_k", "GEV"],
+        ascending=[True, False]
+    )
+
+    optimal_df.to_csv(
+        opj(derivpath, "subject_optimal_k_summary.csv"),
         index=False
     )
 
-    best_idx = run_df["GEV"].idxmax()
-    best_row = run_df.loc[best_idx]
-    best_model = best_row["model"]
+    # Create group-level input from all optimal subject-level maps.
+    group_cluster_centers = np.hstack(subject_clusters)
 
-    centers_best = best_model.cluster_centers_.T
+    subject_maps_by_group[group] = group_cluster_centers.copy()
+    info_by_group[group] = raw.info.copy()
 
-    print(
-        f"Best seed for k={k}: seed={int(best_row['Seed'])}, "
-        f"GEV={float(best_row['GEV']):.6f}"
-    )
+    print(f"{group}: group-level input shape = {group_cluster_centers.shape}")
 
-    # Save centers only for the best seed of this k
     np.save(
-        opj(derivpath, f"group_microstates_k{k}.npy"),
-        centers_best
+        opj(derivpath, "group_level_microstate_data.npy"),
+        group_cluster_centers
     )
 
-    np.savetxt(
-        opj(derivpath, f"group_microstates_k{k}.csv"),
-        centers_best,
-        delimiter=","
-    )
-
-    # Save fitted best model for this k
     joblib.dump(
-        best_model,
-        opj(derivpath, f"group_model_k{k}.joblib")
+        raw.info,
+        opj(derivpath, "group_level_info.joblib")
     )
 
-    # Save visualization for best model of this k
-    fig_k = best_model.plot(sensors=False)
+    # The paired Cap and Cap-MC conditions are not clustered separately at group level.
+    # Their subject-level maps are pooled after all six groups finish.
+    if group in cap_groups:
+        print(
+            f"{group}: subject-level maps saved; separate group-level "
+            "clustering skipped because Cap and Cap-MC will be pooled."
+        )
+    else:
+        group_data = ChData(group_cluster_centers, raw.info)
+        print("Group-level GFP shape:", group_data.get_data().shape)
+        
+#################################################################################################
+# -------------- Group-level microstate analysis using the group-level funtion-------------------
+        run_group_level_microstates(
+            group_data=group_data,
+            derivpath=derivpath,
+            group_name=group,
+        )
+#################################################################################################
+# Pooled Cap + Cap-MC group-level analysis
+required_cap_groups = {"cap", "capmc"}
+missing_cap_groups = required_cap_groups - set(subject_maps_by_group)
 
-    fig_k.suptitle(
-        f"Group microstates | k={k} | best seed by max GEV",
-        fontsize=20
+if missing_cap_groups:
+    raise KeyError(
+        f"Missing subject-level maps for: {sorted(missing_cap_groups)}"
     )
 
-    group_report.add_figure(
-        fig_k,
-        title=f"Group Microstates k={k}"
-    )
+cap_maps = subject_maps_by_group["cap"]
+capmc_maps = subject_maps_by_group["capmc"]
+cap_info = info_by_group["cap"]
+capmc_info = info_by_group["capmc"]
 
-    fig_k.savefig(
-        opj(derivpath, f"group_microstates_k{k}.svg"),
-        format="svg",
-        dpi=600,
-        bbox_inches="tight",
-        transparent=True
-    )
-
-    plt.close(fig_k)
-
-    # Store one row per k: best seed only
-    group_results.append({
-        "k": int(k),
-        "Best_Seed": int(best_row["Seed"]),
-        "GEV": float(best_row["GEV"]),
-        "Silhouette": float(best_row["Silhouette"]),
-        "Calinski-Harabasz": float(best_row["Calinski-Harabasz"]),
-        "Dunn": float(best_row["Dunn"]),
-        "Davies-Bouldin": float(best_row["Davies-Bouldin"])
-    })
-
-# After all k values tested:
-# compute group-level quality indices
-group_df = pd.DataFrame(group_results)
-group_df = group_df.sort_values("k").reset_index(drop=True)
-
-# Select optimal group-level k using GEV knee / elbow
-k_values = pd.to_numeric(group_df["k"], errors="coerce").to_numpy()
-gev_values = pd.to_numeric(group_df["GEV"], errors="coerce").to_numpy()
-
-valid = ~np.isnan(k_values) & ~np.isnan(gev_values)
-k_values_valid = k_values[valid]
-gev_values_valid = gev_values[valid]
-
-if len(gev_values_valid) < 6:
+if cap_info["ch_names"] != capmc_info["ch_names"]:
     raise ValueError(
-        f"Only {len(gev_values_valid)} valid GEV values available. "
-        "NeuroKit find_knee requires at least 6 values."
+        "Cap and Cap-MC channel names/order differ; they cannot be pooled safely."
     )
 
-gev_knee_k = nk.find_knee(
-    y=gev_values_valid,
-    x=k_values_valid,
-    S=1.0,
-    show=False,
-    verbose=True
+pooled_cap_maps = np.hstack([cap_maps, capmc_maps])
+
+print("Cap maps shape:", cap_maps.shape)
+print("Cap-MC maps shape:", capmc_maps.shape)
+print("Pooled Cap/Cap-MC maps shape:", pooled_cap_maps.shape)
+
+pooled_derivpath = (
+    basepath
+    / "derivatives"
+    / "microstate_cap_capmc_pooled"
 )
-
-gev_knee_k = int(gev_knee_k)
-
-print(f"\nOptimal group-level k by GEV knee: {gev_knee_k}")
-
-matching_rows = group_df[group_df["k"] == gev_knee_k]
-
-if matching_rows.empty:
-    raise ValueError(
-        f"Detected GEV knee k={gev_knee_k}, but this k is not present in group_df. "
-        f"Available k values: {group_df['k'].tolist()}"
-    )
-
-optimal_group_row = matching_rows.iloc[0]
-
-# Save optimal-k summary
-optimal_group_summary = pd.DataFrame([{
-    "optimal_k": int(optimal_group_row["k"]),
-    "selection_method": "GEV_knee",
-    "Best_Seed": int(optimal_group_row["Best_Seed"]),
-    "GEV": float(optimal_group_row["GEV"]),
-    "Silhouette": float(optimal_group_row["Silhouette"]),
-    "Calinski-Harabasz": float(optimal_group_row["Calinski-Harabasz"]),
-    "Dunn": float(optimal_group_row["Dunn"]),
-    "Davies-Bouldin": float(optimal_group_row["Davies-Bouldin"]),
-}])
-
-optimal_group_summary.to_csv(
-    opj(derivpath, "group_optimal_k_summary_GEV_knee.csv"),
-    index=False
-)
-
-# Save/copy optimal group model and centers
-optimal_model = joblib.load(
-    opj(derivpath, f"group_model_k{gev_knee_k}.joblib")
-)
-
-optimal_centers = optimal_model.cluster_centers_.T
+pooled_derivpath.mkdir(parents=True, exist_ok=True)
 
 np.save(
-    opj(derivpath, f"group_microstates_OPTIMAL_k{gev_knee_k}_GEV_knee.npy"),
-    optimal_centers
-)
-
-np.savetxt(
-    opj(derivpath, f"group_microstates_OPTIMAL_k{gev_knee_k}_GEV_knee.csv"),
-    optimal_centers,
-    delimiter=","
+    opj(pooled_derivpath, "group_level_microstate_data.npy"),
+    pooled_cap_maps
 )
 
 joblib.dump(
-    optimal_model,
-    opj(derivpath, f"group_model_OPTIMAL_k{gev_knee_k}_GEV_knee.joblib")
+    cap_info,
+    opj(pooled_derivpath, "group_level_info.joblib")
 )
 
-# Plot GEV knee / elbow for this group-level solution
-fig_gev, ax = plt.subplots(figsize=(8, 6))
-ax.plot(
-    group_df["k"],
-    group_df["GEV"],
-    marker="o",
-    linewidth=2
+pooled_group_data = ChData(pooled_cap_maps, cap_info)
+
+#################################################################################################
+# -------------- Group-level microstate analysis using the group-level funtion-------------------
+run_group_level_microstates(
+    group_data=pooled_group_data,
+    derivpath=pooled_derivpath,
+    group_name="cap_capmc_pooled",
 )
-ax.axvline(
-    gev_knee_k,
-    linestyle="--",
-    color="red",
-    linewidth=2,
-    label=f"GEV elbow k={gev_knee_k}"
-)
-
-ax.set_title(
-    f"Group-level GEV elbow detection | optimal k={gev_knee_k}",
-    fontsize=20,
-    fontweight="bold"
-)
-
-ax.set_xlabel("Number of clusters (k)", fontsize=18)
-ax.set_ylabel("GEV", fontsize=18)
-ax.set_xticks(group_df["k"])
-ax.tick_params(axis="both", labelsize=16)
-ax.grid(alpha=0.25)
-ax.legend(frameon=False, fontsize=16)
-
-plt.tight_layout()
-
-group_report.add_figure(
-    fig_gev,
-    title=f"Group-level GEV elbow selection | optimal k={gev_knee_k}"
-)
-
-fig_gev.savefig(
-    opj(derivpath, "group_GEV_knee_selection.svg"),
-    format="svg",
-    dpi=600,
-    bbox_inches="tight",
-    transparent=True
-)
-
-plt.close(fig_gev)
-
-# Raw metric plots
-cluster_numbers_arr = group_df["k"].values
-
-raw_scores = {
-    "GEV": group_df["GEV"].values,
-    "Silhouette": group_df["Silhouette"].values,
-    "Calinski-Harabasz": group_df["Calinski-Harabasz"].values,
-    "Dunn": group_df["Dunn"].values,
-    "Davies-Bouldin": group_df["Davies-Bouldin"].values,
-}
-
-n_metrics = len(raw_scores)
-n_cols = 3
-n_rows = math.ceil(n_metrics / n_cols)
-
-fig_raw, axes = plt.subplots(
-    n_rows,
-    n_cols,
-    sharex=True,
-    figsize=(12, 8)
-)
-
-axes = axes.flatten()
-
-for i, (metric, values) in enumerate(raw_scores.items()):
-    axes[i].bar(
-        x=cluster_numbers_arr,
-        height=values
-    )
-
-    axes[i].axvline(
-        gev_knee_k,
-        linestyle="--",
-        color="red",
-        linewidth=1.5
-    )
-
-    axes[i].set_title(metric, fontsize=20, fontweight="bold")
-    axes[i].tick_params(axis="both", labelsize=16)
-    axes[i].grid(axis="y", alpha=0.25)
-
-for j in range(i + 1, len(axes)):
-    axes[j].axis("off")
-
-fig_raw.suptitle(
-    f"Group-level raw clustering metrics | GEV knee k={gev_knee_k}",
-    fontsize=20,
-    fontweight="bold",
-    y=1.02
-)
-
-fig_raw.text(
-    0.03,
-    0.5,
-    "Raw score",
-    ha="center",
-    va="center",
-    rotation=90,
-    fontsize=18
-)
-
-fig_raw.text(
-    0.5,
-    0.03,
-    "Number of clusters",
-    ha="center",
-    va="center",
-    fontsize=18
-)
-
-fig_raw.tight_layout(rect=[0.05, 0.05, 1, 0.96])
-
-group_report.add_figure(
-    fig_raw,
-    title="Group-level raw clustering metrics"
-)
-
-fig_raw.savefig(
-    opj(derivpath, "group_raw_metrics.svg"),
-    format="svg",
-    dpi=600,
-    bbox_inches="tight",
-    transparent=True
-)
-
-plt.close(fig_raw)
-
-# Normalized metrics:
-# direction-aware normalization
-# Higher normalized score = better for all metrics
-def minmax_score(values, higher_is_better=True):
-    values = np.asarray(values, dtype=float)
-    values = np.where(
-        np.isfinite(values),
-        values,
-        np.nan
-    )
-
-    if not higher_is_better:
-        values = -values
-    vmin = np.nanmin(values)
-    vmax = np.nanmax(values)
-    if np.isclose(vmin, vmax):
-        return np.zeros_like(values)
-    return (values - vmin) / (vmax - vmin)
-
-normalized_scores = {
-    "GEV": minmax_score(
-        group_df["GEV"].values,
-        higher_is_better=True
-    ),
-    "Silhouette": minmax_score(
-        group_df["Silhouette"].values,
-        higher_is_better=True
-    ),
-    "Calinski-Harabasz": minmax_score(
-        group_df["Calinski-Harabasz"].values,
-        higher_is_better=True
-    ),
-    "Dunn": minmax_score(
-        group_df["Dunn"].values,
-        higher_is_better=True
-    ),
-    "DB_inv": minmax_score(
-        group_df["Davies-Bouldin"].values,
-        higher_is_better=False
-    ),
-}
-
-normalized_scores_df = pd.DataFrame(
-    normalized_scores,
-    index=cluster_numbers_arr
-)
-
-normalized_scores_df.index.name = "k"
-normalized_scores_df = normalized_scores_df.reset_index()
-
-normalized_scores_df.to_csv(
-    opj(derivpath, "group_normalized_quality_indices.csv"),
-    index=False
-)
-
-metrics = list(normalized_scores.keys())
-n_metrics = len(metrics)
-
-bar_width = 0.11
-x = np.arange(len(cluster_numbers_arr))
-
-fig_norm, ax = plt.subplots(figsize=(12, 7))
-
-for i, metric in enumerate(metrics):
-    ax.bar(
-        x + i * bar_width,
-        normalized_scores[metric],
-        width=bar_width,
-        label=metric
-    )
-
-# Mark GEV-knee k
-knee_position = np.where(cluster_numbers_arr == gev_knee_k)[0]
-
-if len(knee_position) > 0:
-    knee_x = knee_position[0] + bar_width * (n_metrics - 1) / 2
-
-    ax.axvline(
-        knee_x,
-        linestyle="--",
-        color="red",
-        linewidth=2,
-        label=f"GEV elbow k={gev_knee_k}"
-    )
-ax.set_xticks(
-    x + bar_width * (n_metrics - 1) / 2
-)
-ax.set_xticklabels(
-    [str(k) for k in cluster_numbers_arr],
-    fontsize=16
-)
-ax.set_title(
-    "Group-level normalized clustering metrics",
-    fontsize=20,
-    fontweight="bold"
-)
-ax.set_xlabel(
-    "Number of clusters",
-    fontsize=18
-)
-ax.set_ylabel(
-    "Normalized score",
-    fontsize=18
-)
-ax.tick_params(
-    axis="both",
-    labelsize=16
-)
-ax.legend(
-    frameon=False,
-    fontsize=14,
-    ncol=2
-)
-ax.grid(axis="y", alpha=0.25)
-fig_norm.tight_layout()
-
-group_report.add_figure(
-    fig_norm,
-    title="Group-level normalized metrics"
-)
-fig_norm.savefig(
-    opj(derivpath, "group_normalized_metrics.svg"),
-    format="svg",
-    dpi=600,
-    bbox_inches="tight",
-    transparent=True
-)
-plt.close(fig_norm)
-
-# Save group-level report
-group_report.save(
-    opj(derivpath, "group_microstate_report.html"),
-    overwrite=True,
-    open_browser=False
-)
-
-print(f"\nGroup-level analysis completed successfully and saved to: {derivpath}")
-print(f"Optimal group-level k by GEV knee: {gev_knee_k}")
-
-# %%
-# -------------- Group-level GEV knee detection using NeuroKit2 find_knee -------------------
-matplotlib.use('Agg')  
-basepath = Path.cwd()  
-comparison_dir = basepath /  "derivatives" / "GROUP_COMPARISION"/ "microstate"                             
-comparison_dir.mkdir(parents=True, exist_ok=True)
-
-metric_abp = pd.read_csv(
-    r"E:\Pouya\Cohort study\EEG_projects\derivatives\microstate_abp\group_normalized_quality_indices.csv"
-)
-metric_abphc = pd.read_csv(
-    r"E:\Pouya\Cohort study\EEG_projects\derivatives\microstate_abphc\group_normalized_quality_indices.csv"
-)
-
-metric_cap = pd.read_csv(
-    r"E:\Pouya\Cohort study\EEG_projects\derivatives\microstate_cap\group_normalized_quality_indices.csv"
-)
-metric_caphc = pd.read_csv(
-    r"E:\Pouya\Cohort study\EEG_projects\derivatives\microstate_caphc\group_normalized_quality_indices.csv"
-)
-
-metric_cbp = pd.read_csv(
-    r"E:\Pouya\Cohort study\EEG_projects\derivatives\microstate_cbp\group_normalized_quality_indices.csv"
-)
-metric_cbphc = pd.read_csv(
-    r"E:\Pouya\Cohort study\EEG_projects\derivatives\microstate_cbphc\group_normalized_quality_indices.csv"
-)
-
-metric_dfs = {
-    "ABP": metric_abp,
-    "ABP-MC": metric_abphc,
-    "Cap": metric_cap,
-    "Cap-MC": metric_caphc,
-    "CBP": metric_cbp,
-    "CBP-MC": metric_cbphc,
-}
-
-# Find GEV knee / elbow for each group
-fig, axes = plt.subplots(2, 3, figsize=(14, 8), sharex=True)
-axes = axes.ravel()
-
-gev_knee_results = []
-
-for ax, (group, df) in zip(axes, metric_dfs.items()):
-
-    df = df.copy()
-    df.columns = df.columns.str.strip()
-    df = df.sort_values("k")
-
-    k_values = pd.to_numeric(df["k"], errors="coerce").to_numpy()
-    gev_values = pd.to_numeric(df["GEV"], errors="coerce").to_numpy()
-
-    valid = ~np.isnan(k_values) & ~np.isnan(gev_values)
-    k_values = k_values[valid]
-    gev_values = gev_values[valid]
-
-    if len(gev_values) < 6:
-        raise ValueError(
-            f"{group} has only {len(gev_values)} valid GEV values. "
-            "NeuroKit find_knee requires at least 6 values."
-        )
-
-    knee_k = nk.find_knee(
-        y=gev_values,
-        x=k_values,
-        S=1.0
-    )
-
-    knee_k = int(knee_k)
-
-    gev_knee_results.append({
-        "Group": group,
-        "GEV_knee_k": knee_k
-    })
-
-    ax.plot(k_values, gev_values, marker="o", linewidth=2)
-    ax.axvline(knee_k, linestyle="--", color="red", label=f"Knee k={knee_k}", linewidth=2)
-
-    ax.set_title(f"{group}: GEV knee k={knee_k}", fontweight="bold", fontsize=18)
-    ax.set_xlabel("Number of clusters (k)", fontsize=18)
-    ax.set_ylabel("GEV", fontsize=18)
-    ax.set_xticks(k_values)
-    ax.tick_params(axis="both", labelsize=18)
-    ax.grid(alpha=0.25)
-    ax.legend(frameon=False, fontsize=18)
-
-fig.suptitle(
-    "GEV elbow detection across groups",
-    fontsize=20,
-    fontweight="bold",
-    y=1.04
-)
-
-plt.tight_layout()
-
-plt.savefig (opj (comparison_dir, "GEV_kne.svg"),
-    format="svg",
-    dpi=600,
-    bbox_inches="tight",
-    transparent=True
-)
-plt.show()
-
-gev_knee_results = pd.DataFrame(gev_knee_results)
-
-gev_knee_results.to_csv(opj (comparison_dir, "GEV_knee.csv"), index=False)
-
-print(gev_knee_results)
+#################################################################################################
 
 # %%
 # -------------- Microstate transition analysis for both groups -------------------
+basepath = Path.cwd()
+comparison_dir = basepath / "derivatives" / "MICROSTATE_COMPARISON_5K" 
+comparison_dir.mkdir(parents=True, exist_ok=True)
 
 matplotlib.use("Agg")
 # Paths to group-level microstate models (templates) for both groups
-derivpath_abp = basepath / "derivatives" / "microstate_abp"
-derivpath_abphc = basepath / "derivatives" / "microstate_abphc"
+derivpath_ncbp = basepath / "derivatives" / "microstate_ncbp"
+derivpath_ncbpmc = basepath / "derivatives" / "microstate_ncbpmc"
 
 derivpath_cap = basepath / "derivatives" / "microstate_cap"
-derivpath_caphc = basepath / "derivatives" / "microstate_caphc"
+derivpath_capmc = basepath / "derivatives" / "microstate_capmc"
 
-derivpath_cap_pooled = basepath / "derivatives" / "microstate_cap_caphc_pooled"
+derivpath_cap_pooled = basepath / "derivatives" / "microstate_cap_capmc_pooled"
 
 derivpath_cbp = basepath / "derivatives" / "microstate_cbp"
-derivpath_cbphc = basepath / "derivatives" / "microstate_cbphc"
+derivpath_cbpmc = basepath / "derivatives" / "microstate_cbpmcl"
 
 # Paths to preprocessed data for all groups
-datapath_abp = basepath / "derivatives" / "preprocess_abp"
-datapath_abphc = basepath / "derivatives" / "preprocess_abphc"
+datapath_ncbp = basepath / "derivatives" / "preprocess_ncbp"
+datapath_ncbpmc = basepath / "derivatives" / "preprocess_ncbpmc"
 
 datapath_cap = basepath / "derivatives" / "preprocess_cap"
-datapath_caphc = basepath / "derivatives" / "preprocess_caphc"
+datapath_capmc = basepath / "derivatives" / "preprocess_capmc"
 
 datapath_cbp = basepath / "derivatives" / "preprocess_cbp"
-datapath_cbphc = basepath / "derivatives" / "preprocess_cbphc"
+datapath_cbpmc = basepath / "derivatives" / "preprocess_cbpmc"
 
 # Load group-level microstate models (templates) for all groups
-model_abp  = joblib.load(opj(derivpath_abp, "group_model_k5.joblib"))
-model_abphc = joblib.load(opj(derivpath_abphc, "group_model_k5.joblib"))
+model_ncbp  = joblib.load(opj(derivpath_ncbp, "group_model_k5.joblib"))
+model_ncbpmc = joblib.load(opj(derivpath_ncbpmc, "group_model_k5.joblib"))
 
 # model_cap  = joblib.load(opj(derivpath_cap, "group_model_k5.joblib"))
-# model_caphc = joblib.load(opj(derivpath_caphc, "group_model_k5.joblib"))
+# model_capmc = joblib.load(opj(derivpath_capmc, "group_model_k5.joblib"))
 model_cap_pooled = joblib.load(
     opj(derivpath_cap_pooled, "group_model_k5.joblib")
 )
 
 model_cbp  = joblib.load(opj(derivpath_cbp, "group_model_k5.joblib"))
-model_cbphc = joblib.load(opj(derivpath_cbphc, "group_model_k5.joblib"))
+model_cbpmc = joblib.load(opj(derivpath_cbpmc, "group_model_k5.joblib"))
 
 """
     ⚠ WARNING ⚠
     
     The orders below are determined by spatial correlation matching
-    between the discovered microstate maps and canonical A-E maps.
+    between the discovered microstate maps and canonical A-f maps.
     They MUST be re-evaluated manually ANY time:
     DO NOT assume these remain stable across analyses.
 
 """
-order_abp =            [ 0,  4,  3,  2,  1 ]
-order_abphc =          [ 4,  2,  1,  3,  0 ]
 
-order_cap =            [ 0,  1,  3,  2,  4 ]
-order_caphc =          [ 0,  1,  3,  2,  4 ]
+order_cap =            [ 4,  0,  2,  1,  3 ]
+order_capmc =          [ 4,  0,  2,  1,  3 ]
 
-order_cbp =            [ 4,  1,  3,  2,  0 ]
-order_cbphc =          [ 0,  1,  4,  2,  3 ]
+order_ncbp =           [ 2,  4,  3,  0,  1 ]
+order_ncbpmc =         [ 3,  2,  0,  4,  1 ]
 
-cluster_names_target = ["A","B","C","D","E"]
+order_cbp =            [ 2,  3,  4,  1,  0 ]
+order_cbpmc =          [ 4,  2,  3,  1,  0 ]
+
+cluster_names_target = ["A","B","C","D","E",] 
 microstates = cluster_names_target[:]
 
 # Reorder & rename 
 try:
-    model_abp.reorder_clusters(order=order_abp)
-    model_abp.rename_clusters(new_names=cluster_names_target)
-    joblib.dump(model_abp, opj(derivpath_abp, "group_model_k5_final.joblib"))
-    print("abp: applied reorder/rename = saved group_model_k5_final.joblib")
+    model_ncbp.reorder_clusters(order=order_ncbp)
+    model_ncbp.rename_clusters(new_names=cluster_names_target)
+    joblib.dump(model_ncbp, opj(derivpath_ncbp, "group_model_k5_final.joblib"))
+    print("ncbp: applied reorder/rename = saved group_model_k5_final.joblib")
 except Exception as e:
-    print(f"[WARN] abp reorder/rename failed: {e}")
+    print(f"[WARN] ncbp reorder/rename failed: {e}")
 
 try:
-    model_abphc.reorder_clusters(order=order_abphc)
-    model_abphc.rename_clusters(new_names=cluster_names_target)
-    joblib.dump(model_abphc, opj(derivpath_abphc, "group_model_k5_final.joblib"))
-    print("abphc: applied reorder/rename = saved group_model_k5_final.joblib")
+    model_ncbpmc.reorder_clusters(order=order_ncbpmc)
+    model_ncbpmc.rename_clusters(new_names=cluster_names_target)
+    joblib.dump(model_ncbpmc, opj(derivpath_ncbpmc, "group_model_k5_final.joblib"))
+    print("ncbpmc: applied reorder/rename = saved group_model_k5_final.joblib")
 except Exception as e:
-    print(f"[WARN] abphc reorder/rename failed: {e}")
+    print(f"[WARN] ncbpmc reorder/rename failed: {e}")
      
 try:
     model_cap_pooled.reorder_clusters(order=order_cap)
@@ -1015,66 +1309,130 @@ except Exception as e:
     print(f"[WARN] cbp reorder/rename failed: {e}") 
     
 try:
-    model_cbphc.reorder_clusters(order=order_cbphc)
-    model_cbphc.rename_clusters(new_names=cluster_names_target)
-    joblib.dump(model_cbphc, opj(derivpath_cbphc, "group_model_k5_final.joblib"))
-    print("cbphc: applied reorder/rename = saved group_model_k5_final.joblib")
+    model_cbpmc.reorder_clusters(order=order_cbpmc)
+    model_cbpmc.rename_clusters(new_names=cluster_names_target)
+    joblib.dump(model_cbpmc, opj(derivpath_cbpmc, "group_model_k5_final.joblib"))
+    print("cbpmc: applied reorder/rename = saved group_model_k5_final.joblib")
 except Exception as e:
-    print(f"[WARN] cbphc reorder/rename failed: {e}")
+    print(f"[WARN] cbpmc reorder/rename failed: {e}")
     
 # Extract final cluster names (after potential renaming)
-cluster_names_abp  = list(getattr(model_abp,  "cluster_names", cluster_names_target))
-cluster_names_abphc = list(getattr(model_abphc, "cluster_names", cluster_names_target))
+cluster_names_ncbp  = list(getattr(model_ncbp,  "cluster_names", cluster_names_target))
+cluster_names_ncbpmc = list(getattr(model_ncbpmc, "cluster_names", cluster_names_target))
 
 cluster_names_cap = list(getattr(model_cap_pooled, "cluster_names", cluster_names_target))
-cluster_names_caphc = list(getattr(model_cap_pooled, "cluster_names", cluster_names_target))
+cluster_names_capmc = list(getattr(model_cap_pooled, "cluster_names", cluster_names_target))
 
 cluster_names_cbp  = list(getattr(model_cbp,  "cluster_names", cluster_names_target))
-cluster_names_cbphc = list(getattr(model_cbphc, "cluster_names", cluster_names_target))
+cluster_names_cbpmc = list(getattr(model_cbpmc, "cluster_names", cluster_names_target))
 
 # Plot both templates separately
-fig_abp = model_abp.plot(sensors=False)
-fig_abp.suptitle("abp group microstates (k=5, A-E)", fontsize=20)
-out_svg_abp = opj(comparison_dir, "abp_group_microstates_k5_labeled_A-E.svg")
-fig_abp.savefig(out_svg_abp, format="svg", dpi=600,
+fig_ncbp = model_ncbp.plot(sensors=False, contours=0,show=False)
+fig_ncbp.suptitle("ncbp group microstates", fontsize=20)
+out_svg_ncbp = opj(comparison_dir, "ncbp_group_microstates_k5.svg")
+fig_ncbp.savefig(out_svg_ncbp, format="svg", dpi=600,
                 bbox_inches="tight", transparent=True)
-plt.close(fig_abp)
+plt.close(fig_ncbp)
 
-fig_abphc = model_abphc.plot(sensors=False)
-fig_abphc.suptitle("abphc group microstates (k=5, A-E)", fontsize=20)
-out_svg_abphc = opj(comparison_dir, "abphc_group_microstates_k5_labeled_A-E.svg")
-fig_abphc.savefig(out_svg_abphc, format="svg", dpi=600,
+fig_ncbpmc = model_ncbpmc.plot(sensors=False, contours=0,show=False)
+fig_ncbpmc.suptitle("ncbpmc group microstates", fontsize=20)
+out_svg_ncbpmc = opj(comparison_dir, "ncbpmc_group_microstates_k5.svg")
+fig_ncbpmc.savefig(out_svg_ncbpmc, format="svg", dpi=600,
                 bbox_inches="tight", transparent=True)
-plt.close(fig_abphc)
+plt.close(fig_ncbpmc)
 
-fig_cap = model_cap_pooled.plot(sensors=False)
-fig_cap.suptitle("cap group microstates (k=5, A-E)", fontsize=20)
-out_svg_cap = opj(comparison_dir, "cap_group_microstates_k5_labeled_A-E.svg")
+fig_cap = model_cap_pooled.plot(sensors=False, contours=0,show=False)
+fig_cap.suptitle("cap group microstates", fontsize=20)
+out_svg_cap = opj(comparison_dir, "cap_group_microstates_k5.svg")
 fig_cap.savefig(out_svg_cap, format="svg", dpi=600,
                 bbox_inches="tight", transparent=True)
 plt.close(fig_cap)
 
-fig_caphc = model_cap_pooled.plot(sensors=False)
-fig_caphc.suptitle("caphc group microstates (k=5, A-E)", fontsize=20)
-out_svg_caphc = opj(comparison_dir, "caphc_group_microstates_k5_labeled_A-E.svg")
-fig_caphc.savefig(out_svg_caphc, format="svg", dpi=600,
+fig_capmc = model_cap_pooled.plot(sensors=False, contours=0,show=False)
+fig_capmc.suptitle("capmc group microstates", fontsize=20)
+out_svg_capmc = opj(comparison_dir, "capmc_group_microstates_k5.svg")
+fig_capmc.savefig(out_svg_capmc, format="svg", dpi=600,
                 bbox_inches="tight", transparent=True)
-plt.close(fig_caphc)
+plt.close(fig_capmc)
 
-fig_cbp = model_cbp.plot(sensors=False)
-fig_cbp.suptitle("cbp group microstates (k=5, A-E)", fontsize=20)
-out_svg_cbp = opj(comparison_dir, "cbp_group_microstates_k5_labeled_A-E.svg")
+fig_cbp = model_cbp.plot(sensors=False, contours=0,show=False)
+fig_cbp.suptitle("cbp group microstates", fontsize=20)
+out_svg_cbp = opj(comparison_dir, "cbp_group_microstates_k5.svg")
 fig_cbp.savefig(out_svg_cbp, format="svg", dpi=600,
                 bbox_inches="tight", transparent=True)
 plt.close(fig_cbp)
 
-fig_cbphc = model_cbphc.plot(sensors=False)
-fig_cbphc.suptitle("cbphc group microstates (k=5, A-E)", fontsize=20)
-out_svg_cbphc = opj(comparison_dir, "cbphc_group_microstates_k5_labeled_A-E.svg")
-fig_cbphc.savefig(out_svg_cbphc, format="svg", dpi=600,
+fig_cbpmc = model_cbpmc.plot(sensors=False, contours=0,show=False)
+fig_cbpmc.suptitle("cbpmc group microstates", fontsize=20)
+out_svg_cbpmc = opj(comparison_dir, "cbpmc_group_microstates_k5.svg")
+fig_cbpmc.savefig(out_svg_cbpmc, format="svg", dpi=600,
                 bbox_inches="tight", transparent=True)
-plt.close(fig_cbphc)
+plt.close(fig_cbpmc)
 
+# Plot all maps in 1 figure for easier visual comparison
+models = {
+
+    "Cap": model_cap_pooled,
+    "Cap-MC": model_cap_pooled,
+    "nCBP": model_ncbp,
+    "nCBP-MC": model_ncbpmc,
+    "CBP": model_cbp,
+    "CBP-MC": model_cbpmc,
+}
+
+
+state_names = ["A", "B", "C", "D", "E"]
+
+n_rows = len(models)
+n_cols = 5
+
+fig, axes = plt.subplots(
+    n_rows,
+    n_cols,
+    figsize=(3.0 * n_cols, 2.6 * n_rows),
+    constrained_layout=True
+)
+
+for row_idx, (group_name, model) in enumerate(models.items()):
+
+    # Pycrostates usually stores maps as (n_clusters, n_channels)
+    maps = model.cluster_centers_
+
+    # Get MNE info from model
+    info = model.info
+
+    for col_idx in range(n_cols):
+        ax = axes[row_idx, col_idx]
+
+        mne.viz.plot_topomap(
+            maps[col_idx],
+            info,
+            axes=ax,
+            show=False,
+            sensors=False,
+            contours=0,
+        )
+
+        if row_idx == 0:
+            ax.set_title(state_names[col_idx], fontsize=30, fontweight="bold")
+
+        if col_idx == 0:
+            ax.set_ylabel(group_name, fontsize=30, rotation=0, fontweight="bold")
+
+fig.suptitle("Group microstate maps,", fontsize=40, fontweight="bold")
+
+out_svg_all = opj(comparison_dir, "all_group_microstates_k5_A-E.svg")
+fig.savefig(
+    out_svg_all,
+    format="svg",
+    dpi=600,
+    bbox_inches="tight",
+    transparent=True
+)
+
+plt.close(fig)
+
+# %%
 def list_subjects_from_microstate_summary(datapath, derivpath_group):
     """
     Return subjects that:
@@ -1103,7 +1461,7 @@ def list_subjects_from_microstate_summary(datapath, derivpath_group):
 
     return valid_subs
 
-# Backfitting
+# -------------- Backfittings -------------------
 all_long = []
 all_P = []
 
@@ -1111,35 +1469,28 @@ all_P = []
 P_by_group = {}
 subjects_by_group = {}
 
-SEG_KW = dict(
-    factor=5,
-    half_window_size=3,
-    reject_edges=True,
-)
-
 # Containers for TANOVA maps
-maps_abp = {ms: [] for ms in microstates}
-maps_abphc = {ms: [] for ms in microstates}
-
 maps_cap = {ms: [] for ms in microstates}
-maps_caphc = {ms: [] for ms in microstates}
+maps_capmc = {ms: [] for ms in microstates}
+
+maps_ncbp = {ms: [] for ms in microstates}
+maps_ncbpmc = {ms: [] for ms in microstates}
 
 maps_cbp = {ms: [] for ms in microstates}
-maps_cbphc = {ms: [] for ms in microstates}
+maps_cbpmc = {ms: [] for ms in microstates}
 
-# IMPORTANT:
-# Cap and Cap-MC now use the SAME pooled template.
+
 backfit_specs = [
-    ("ABP", datapath_abp, derivpath_abp, model_abp, cluster_names_abp, "group_specific"),
-    ("ABP-MC", datapath_abphc, derivpath_abphc, model_abphc, cluster_names_abphc, "group_specific"),
-
-    # IMPORTANT: 
+        # IMPORTANT: 
     # Cap and Cap-MC now use the SAME pooled template.
     ("Cap", datapath_cap, derivpath_cap, model_cap_pooled, cluster_names_cap, "cap_capmc_pooled"),
-    ("Cap-MC", datapath_caphc, derivpath_caphc, model_cap_pooled, cluster_names_caphc, "cap_capmc_pooled"),
+    ("Cap-MC", datapath_capmc, derivpath_capmc, model_cap_pooled, cluster_names_capmc, "cap_capmc_pooled"),
+    
+    ("nCBP", datapath_ncbp, derivpath_ncbp, model_ncbp, cluster_names_ncbp, "group_specific"),
+    ("nCBP-MC", datapath_ncbpmc, derivpath_ncbpmc, model_ncbpmc, cluster_names_ncbpmc, "group_specific"),
 
     ("CBP", datapath_cbp, derivpath_cbp, model_cbp, cluster_names_cbp, "group_specific"),
-    ("CBP-MC", datapath_cbphc, derivpath_cbphc, model_cbphc, cluster_names_cbphc, "group_specific"),
+    ("CBP-MC", datapath_cbpmc, derivpath_cbpmc, model_cbpmc, cluster_names_cbpmc, "group_specific"),
 ]
 
 for group_name, datapath, derivpath_group, model_group, cluster_names, template_type in backfit_specs:
@@ -1172,9 +1523,16 @@ for group_name, datapath, derivpath_group, model_group, cluster_names, template_
         raw.pick_types(eeg=True)
         raw.filter(l_freq=None, h_freq=40, verbose="ERROR")
         raw.resample(125, verbose="ERROR")
-
-        segmentation = model_group.predict(raw, **SEG_KW)
-
+        
+        segmentation = model_group.predict(
+            raw,    
+            factor=5,
+            half_window_size=3,
+            min_segment_length=5,
+            reject_by_annotation=True,
+            reject_edges=True
+        )
+            
         data = raw.get_data(picks="eeg")
         labels_attr = "labels_" if hasattr(segmentation, "labels_") else "labels"
         labels = getattr(segmentation, labels_attr)
@@ -1187,18 +1545,18 @@ for group_name, datapath, derivpath_group, model_group, cluster_names, template_
 
             topo = data[:, mask].mean(axis=1)
 
-            if group_name == "ABP":
-                maps_abp[ms_name].append(topo)
-            elif group_name == "ABP-MC":
-                maps_abphc[ms_name].append(topo)
-            elif group_name == "Cap":
+            if group_name == "Cap":
                 maps_cap[ms_name].append(topo)
             elif group_name == "Cap-MC":
-                maps_caphc[ms_name].append(topo)
+                maps_capmc[ms_name].append(topo)
+            elif group_name == "nCBP":
+                maps_ncbp[ms_name].append(topo)
+            elif group_name == "nCBP-MC":
+                maps_ncbpmc[ms_name].append(topo)
             elif group_name == "CBP":
                 maps_cbp[ms_name].append(topo)
             elif group_name == "CBP-MC":
-                maps_cbphc[ms_name].append(topo)
+                maps_cbpmc[ms_name].append(topo)
 
         # Temporal metrics
         metrics = segmentation.compute_parameters()
@@ -1209,30 +1567,26 @@ for group_name, datapath, derivpath_group, model_group, cluster_names, template_
         temporal_all.append(pd.DataFrame([metrics]))
 
         # Save subject-level metrics.
-        if template_type == "cap_capmc_pooled":
-            metrics_filename = "combined_microstate_metrics_pooled_cap_capmc_template.csv"
-            segmentation_filename = "combined_segmentation_pooled_cap_capmc_template.svg"
-        else:
-            metrics_filename = "combined_microstate_metrics.csv"
-            segmentation_filename = "combined_segmentation.svg"
+        metrics_filename = "combined_microstate_metrics.csv"
+        segmentation_filename = "combined_segmentation.svg"
 
         pd.DataFrame([metrics]).to_csv(
             opj(sub_out, metrics_filename),
             index=False
         )
 
-        fig = segmentation.plot(tmin=1, tmax=5)
-        fig.suptitle(
-            f"{group_name} {sub_id} - Microstate Segmentation | {template_type}",
-            fontsize=16
-        )
-        fig.savefig(
-            opj(sub_out, segmentation_filename),
-            dpi=600,
-            bbox_inches="tight",
-            transparent=True
-        )
-        plt.close(fig)
+        # fig = segmentation.plot(tmin=1, tmax=5)
+        # fig.suptitle(
+        #     f"{group_name} {sub_id} - Microstate Segmentation | {template_type}",
+        #     fontsize=16
+        # )
+        # fig.savefig(
+        #     opj(sub_out, segmentation_filename),
+        #     dpi=600,
+        #     bbox_inches="tight",
+        #     transparent=True
+        # )
+        # plt.close(fig)
 
         # Transition matrix
         P_i = segmentation.compute_transition_matrix(
@@ -1245,12 +1599,8 @@ for group_name, datapath, derivpath_group, model_group, cluster_names, template_
     temporal_df = pd.concat(temporal_all, ignore_index=True)
 
     # Save group-level temporal metrics.
-    if template_type == "cap_capmc_pooled":
-        temporal_filename = "temporal_microstate_metrics_pooled_cap_capmc.csv"
-        long_filename = "temporal_microstate_metrics_long_pooled_cap_capmc.csv"
-    else:
-        temporal_filename = "temporal_microstate_metrics.csv"
-        long_filename = "temporal_microstate_metrics_long.csv"
+    temporal_filename = "temporal_microstate_metrics.csv"
+    long_filename = "temporal_microstate_metrics_long.csv"
 
     temporal_df.to_csv(
         opj(derivpath_group, temporal_filename),
@@ -1348,7 +1698,7 @@ for group_name, subs in subjects_by_group.items():
     
 # %%
 # -------------- Plot transition heatmaps via Pycorstate -------------------
-group_order = ["Cap", "Cap-MC", "ABP", "ABP-MC", "CBP", "CBP-MC", ]
+group_order = ["Cap", "Cap-MC", "nCBP", "nCBP-MC", "CBP", "CBP-MC", ]
 
 # Save transition matrices
 P_by_group = {
@@ -1382,12 +1732,14 @@ for group_name, P in P_by_group.items():
     
 # TANOVA map conversion
 maps_by_group = {
-    "ABP": maps_abp,
-    "ABP-MC": maps_abphc,
     "Cap": maps_cap,
-    "Cap-MC": maps_caphc,
+    "Cap-MC": maps_capmc,
+    
+    "nCBP": maps_ncbp,
+    "nCBP-MC": maps_ncbpmc,
+
     "CBP": maps_cbp,
-    "CBP-MC": maps_cbphc,
+    "CBP-MC": maps_cbpmc,
 }
 
 # Convert lists to arrays
@@ -1476,7 +1828,7 @@ plt.close(fig)
 # Plot requested transition difference heatmaps between group and hc pairs
 comparison_pairs = [
     ("Cap", "Cap-MC"),
-    ("ABP", "ABP-MC"),
+    ("nCBP", "nCBP-MC"),
     ("CBP", "CBP-MC"),
 ]
 
@@ -1558,12 +1910,10 @@ plt.close(fig)
 
 #%% # -------------- KDE plots for temporal metrics, by group and microstate --------------
 
-temporal_long_all= pd.read_csv(opj(comparison_dir, "temporal_long_all_groups.csv"))
-
 microstate_order = ["A", "B", "C", "D", "E"]
 comparison_dict = {
     "Cap vs Cap-MC": ["Cap", "Cap-MC"],
-    "ABP vs ABP-MC": ["ABP", "ABP-MC"],
+    "nCBP vs nCBP-MC": ["nCBP", "nCBP-MC"],
     "CBP vs CBP-MC": ["CBP", "CBP-MC"],
 }
 
@@ -1579,8 +1929,8 @@ microstate_order = sorted(temporal_long_all["Microstate"].dropna().unique().toli
 palette = {
     "Cap": "#7b61c9",
     "Cap-MC": "#c6b7eb",
-    "ABP": "#c95a5a",
-    "ABP-MC": "#e89a9a",
+    "nCBP": "#c95a5a",
+    "nCBP-MC": "#e89a9a",
     "CBP": "#4f8fc7",
     "CBP-MC": "#a9cbe8",
 }
@@ -1643,20 +1993,21 @@ for metric in metrics_to_plot:
 )
 
     for ax in g.axes.flat:
-        ax.set_title(ax.get_title(), fontsize=18)
+        ax.set_title(ax.get_title(), fontsize=18, fontweight="bold")
 
     for ax in g.axes.flat:
         ax.grid(axis="y")
-        ax.tick_params(axis="both", labelsize=14)
+        ax.tick_params(axis="both", labelsize=16)
 
     g.fig.suptitle(
         f"{metric}",
         fontsize=20,
+        fontweight="bold",
         y=1.07
     )
     
     for text in g._margin_titles_texts:
-        text.set_fontsize(18)
+        text.set_fontsize(16)
         
     if g.legend is not None:
         g.legend.set_title("Group", prop={"size": 16})
@@ -1678,11 +2029,11 @@ for metric in metrics_to_plot:
         bbox_inches="tight",
         transparent=True
     )
-
+    
     plt.close(g.fig)
     
 # %%
-# -------------- Group comparison analysis for A to E microstates' maps using TANOVA -------------------
+# -------------- Group comparison analysis for all microstates' maps using TANOVA -------------------
 def _normalize_map(m):
     """Center and normalize a map to unit norm."""
     m = np.asarray(m, float)
@@ -1800,6 +2151,21 @@ tanova_results = []
 
 tanova_results = []
 
+comparison_pairs = [
+    ("Cap", "Cap-MC"),
+    ("nCBP", "nCBP-MC"),
+    ("CBP", "CBP-MC"),
+]
+
+maps_by_group = {
+    "nCBP": maps_ncbp,
+    "nCBP-MC": maps_ncbpmc,
+    "Cap": maps_cap,
+    "Cap-MC": maps_capmc,
+    "CBP": maps_cbp,
+    "CBP-MC": maps_cbpmc,
+}
+
 for g1, g2 in comparison_pairs:
     print(f"\nRunning TANOVA: {g1} vs {g2}")
 
@@ -1830,25 +2196,25 @@ tanova_df = pd.DataFrame(tanova_results)
 
 tanova_df["p_raw"] = tanova_df["p_perm"].astype(float)
 
-# FDR correction within each planned group comparison
-tanova_df["p_fdr"] = np.nan
-tanova_df["significant_fdr"] = 0
+# correction within each planned group comparison
+tanova_df["p_corrected"] = np.nan
+tanova_df["sig_corrected"] = 0
 
 for comparison, idx in tanova_df.groupby("Comparison").groups.items():
     pvals = tanova_df.loc[idx, "p_raw"].values
 
-    reject, p_fdr = pg.multicomp(
+    reject, p_corrected = pg.multicomp(
         pvals,
         alpha=0.05,
         method="fdr_bh"
     )
 
-    tanova_df.loc[idx, "p_fdr"] = p_fdr
-    tanova_df.loc[idx, "significant_fdr"] = reject.astype(int)
+    tanova_df.loc[idx, "p_corrected"] = p_corrected
+    tanova_df.loc[idx, "sig_corrected"] = reject.astype(int)
 
 tanova_df["Significant"] = np.where(
-    tanova_df["significant_fdr"] == 1,
-    "Yes (FDR)",
+    tanova_df["sig_corrected"] == 1,
+    "Yes (corrected)",
     "No"
 )
 
@@ -1867,37 +2233,37 @@ def subject_number(sub_id):
         raise ValueError(f"Cannot extract numeric ID from {sub_id}")
     return match.group(1)
 
-def align_cap_pair(P_cap, cap_ids, P_caphc, caphc_ids):
+def align_cap_pair(P_cap, cap_ids, P_capmc, capmc_ids):
     cap_map = {
         subject_number(sub_id): idx
         for idx, sub_id in enumerate(cap_ids)
     }
 
-    caphc_map = {
+    capmc_map = {
         subject_number(sub_id): idx
-        for idx, sub_id in enumerate(caphc_ids)
+        for idx, sub_id in enumerate(capmc_ids)
     }
 
-    common_ids = sorted(set(cap_map) & set(caphc_map))
+    common_ids = sorted(set(cap_map) & set(capmc_map))
 
     print(f"Cap paired alignment: {len(common_ids)} matched subjects")
-    print(f"Cap only excluded: {sorted(set(cap_map) - set(caphc_map))}")
-    print(f"Cap-MC only excluded: {sorted(set(caphc_map) - set(cap_map))}")
+    print(f"Cap only excluded: {sorted(set(cap_map) - set(capmc_map))}")
+    print(f"Cap-MC only excluded: {sorted(set(capmc_map) - set(cap_map))}")
 
     idx_cap = [cap_map[sid] for sid in common_ids]
-    idx_caphc = [caphc_map[sid] for sid in common_ids]
+    idx_capmc = [capmc_map[sid] for sid in common_ids]
 
     P_cap_aligned = P_cap[idx_cap, :, :]
-    P_caphc_aligned = P_caphc[idx_caphc, :, :]
+    P_capmc_aligned = P_capmc[idx_capmc, :, :]
 
     print("Cap aligned shape:", P_cap_aligned.shape)
-    print("Cap-MC aligned shape:", P_caphc_aligned.shape)
+    print("Cap-MC aligned shape:", P_capmc_aligned.shape)
 
-    return P_cap_aligned, P_caphc_aligned, common_ids
+    return P_cap_aligned, P_capmc_aligned, common_ids
 
 comparison_pairs = [
     ("Cap", "Cap-MC"),
-    ("ABP", "ABP-MC"),
+    ("nCBP", "nCBP-MC"),
     ("CBP", "CBP-MC"),
 ]
 
@@ -1978,12 +2344,6 @@ for g1, g2 in comparison_pairs:
                         alternative="two-sided"
                     )
 
-                t_value = stats["T"].iloc[0]
-                dof = stats["dof"].iloc[0]
-                p_value = stats["p-val"].iloc[0]
-                cohen_d = stats["cohen-d"].iloc[0]
-                ci95 = stats["CI95%"].iloc[0]
-
             transition_results.append({
                 "Group1": g1,
                 "Group2": g2,
@@ -1998,18 +2358,18 @@ for g1, g2 in comparison_pairs:
                 f"mean_{g1}": np.nanmean(x_test),
                 f"mean_{g2}": np.nanmean(y_test),
                 "mean_diff_Group1_minus_Group2": np.nanmean(x_test) - np.nanmean(y_test),
-                "t_value": t_value,
-                "dof": dof,
-                "p_value": p_value,
-                "cohen_d": cohen_d,
-                "CI95%": ci95,
+                "t_value": stats["T"].iloc[0],
+                "dof": stats["dof"].iloc[0],
+                "p_value": stats["p_val"].iloc[0],
+                "cohen_d": stats["cohen_d"].iloc[0],
+                "CI95%": stats["CI95"].iloc[0]
             })
 
 transition_df = pd.DataFrame(transition_results)
 
-# FDR correction within each planned group comparison
-transition_df["p_fdr"] = np.nan
-transition_df["significant_fdr"] = 0
+# correction within each planned group comparison
+transition_df["p_corrected"] = np.nan
+transition_df["significant_corrected"] = 0
 
 for comparison, idx in transition_df.groupby("Comparison").groups.items():
 
@@ -2019,7 +2379,7 @@ for comparison, idx in transition_df.groupby("Comparison").groups.items():
     if valid.sum() == 0:
         continue
 
-    reject, p_fdr = pg.multicomp(
+    reject, p_corrected = pg.multicomp(
         pvals[valid],
         alpha=0.05,
         method="fdr_bh"
@@ -2027,8 +2387,8 @@ for comparison, idx in transition_df.groupby("Comparison").groups.items():
 
     valid_indices = transition_df.loc[idx].index[valid]
 
-    transition_df.loc[valid_indices, "p_fdr"] = p_fdr
-    transition_df.loc[valid_indices, "significant_fdr"] = reject.astype(int)
+    transition_df.loc[valid_indices, "p_corrected"] = p_corrected
+    transition_df.loc[valid_indices, "significant_corrected"] = reject.astype(int)
 
 transition_df.to_csv(
     opj(comparison_dir, "NHST_transition_probability_stats.csv"),
@@ -2039,26 +2399,23 @@ print(transition_df)
 print("Saved NHST transition probability comparison results.")
 
 # %%
-from matplotlib.colors import TwoSlopeNorm
 # -------------- Plot the heatmap for each group comparison -------------------
-transition_df= pd.read_csv(
-    opj(comparison_dir, "NHST_transition_probability_stats.csv")
-)
+
 cluster_names_target = ["A", "B", "C", "D", "E"]
 
 comparison_order = [
     "Cap_vs_Cap-MC",
-    "ABP_vs_ABP-MC",
+    "nCBP_vs_nCBP-MC",
     "CBP_vs_CBP-MC",
 ]
 
 comparison_titles = {
     "Cap_vs_Cap-MC": "Cap vs Cap-MC",
-    "ABP_vs_ABP-MC": "ABP vs ABP-MC",
+    "nCBP_vs_nCBP-MC": "nCBP vs nCBP-MC",
     "CBP_vs_CBP-MC": "CBP vs CBP-MC",
 }
 
-def fdr_star(p):
+def pcorr_star(p):
     if pd.isna(p):
         return ""
     elif p < 0.001:
@@ -2103,7 +2460,7 @@ for comparison in comparison_order:
         p_mat.loc[
             from_state,
             to_state
-        ] = row["p_fdr"]
+        ] = row["p_corrected"]
 
 
     # Keep diagonal empty
@@ -2134,7 +2491,7 @@ sns.set_theme(
 fig, axes = plt.subplots(
     nrows=1,
     ncols=len(comparison_order),
-    figsize=(18, 6.5),
+    figsize=(18, 6),
     sharex=True,
     sharey=True
 )
@@ -2145,7 +2502,7 @@ if len(comparison_order) == 1:
 
 # Reserve space for one common colorbar
 fig.subplots_adjust(
-    left=0.07,
+    left=0.14,
     right=0.90,
     bottom=0.15,
     top=0.82,
@@ -2241,7 +2598,7 @@ for i, comparison in enumerate(
                     "—",
                     ha="center",
                     va="center",
-                    fontsize=16,
+                    fontsize=18,
                     color="#777777",
                     zorder=4
                 )
@@ -2254,7 +2611,7 @@ for i, comparison in enumerate(
                 col
             ]
 
-            p_fdr = p_values[
+            p_corrected = p_values[
                 row,
                 col
             ]
@@ -2281,8 +2638,8 @@ for i, comparison in enumerate(
             )
 
 
-            star = fdr_star(
-                p_fdr
+            star = pcorr_star(
+                p_corrected
             )
 
             if star:
@@ -2317,19 +2674,20 @@ for i, comparison in enumerate(
             comparison,
             comparison
         ),
-        fontsize=20,
-        pad=14
+        fontsize=22,
+        pad=14,
+        fontweight="bold"
     )
 
     ax.set_xlabel(
         "To",
-        fontsize=20
+        fontsize=22
     )
 
     if i == 0:
         ax.set_ylabel(
             "From",
-            fontsize=20
+            fontsize=22
         )
     else:
         ax.set_ylabel("")
@@ -2340,7 +2698,7 @@ for i, comparison in enumerate(
 
     ax.tick_params(
         axis="both",
-        labelsize=18,
+        labelsize=20,
         length=4
     )
 
@@ -2358,17 +2716,17 @@ cbar = axes[-1].collections[0].colorbar
 
 cbar.set_label(
     "t statistic",
-    fontsize=20,
+    fontsize=22,
     labelpad=12
 )
 
 cbar.ax.tick_params(
-    labelsize=18
+    labelsize=20
     
 )
 fig.suptitle(
-    "Transition probability differences between pain groups and matched control group",
-    fontsize=20,
+    "Transition probability differences between pain and matched control",
+    fontsize=22,
     fontweight="bold",
     y=0.96
 )
@@ -2388,24 +2746,24 @@ plt.close(fig)
 
 
 # %%
-# -------------------Across-pair comparison of transition-probability alterations-------------------
+# -------------------Across-pair comparison of transition-probability differences-------------------
 # GEE difference-of-differences analysis
 #
 # Outcomes:
 #   20 directed non-self transitions among microstates A-E
 #
 # Contrasts:
-#   (ABP - ABP-MC) - (Cap - Cap-MC)
+#   (nCBP - nCBP-MC) - (Cap - Cap-MC)
 #   (CBP - CBP-MC) - (Cap - Cap-MC)
-#   (ABP - ABP-MC) - (CBP - CBP-MC)
+#   (nCBP - nCBP-MC) - (CBP - CBP-MC)
 
 cluster_names_target = ["A", "B", "C", "D", "E"]
 
 group_order = [
     "Cap",
     "Cap-MC",
-    "ABP",
-    "ABP-MC",
+    "nCBP",
+    "nCBP-MC",
     "CBP",
     "CBP-MC",
 ]
@@ -2418,7 +2776,7 @@ def subject_number(sub_id):
     Examples
     --------
     sub-cap001   -> 001
-    sub-caphc017 -> 017
+    sub-capmc017 -> 017
     """
     match = re.search(r"(\d+)$", str(sub_id))
 
@@ -2536,21 +2894,20 @@ pair_map = {
     "Cap": "Cap",
     "Cap-MC": "Cap",
     
-    "ABP": "ABP",
-    "ABP-MC": "ABP",
+    "nCBP": "nCBP",
+    "nCBP-MC": "nCBP",
+    
     "CBP": "CBP",
     "CBP-MC": "CBP",
 }
 
 condition_map = {
-    "Cap": "Cap",
-    "Cap-MC": "Cap",
-    "ABP": "Pain",
-    
-    "ABP-MC": "Control",
     "Cap": "Pain",
-    
     "Cap-MC": "Control",
+    
+    "nCBP": "Pain",
+    "nCBP-MC": "Control",
+    
     "CBP": "Pain",
     "CBP-MC": "Control",
 }
@@ -2575,7 +2932,7 @@ transition_long_df = transition_long_df.dropna(
 
 transition_long_df["Pair"] = pd.Categorical(
     transition_long_df["Pair"],
-    categories=["Cap", "ABP", "CBP"],
+    categories=["Cap", "nCBP", "CBP"],
     ordered=True
 )
 
@@ -2622,7 +2979,6 @@ print(
     f"{sorted(capmc_ids - cap_ids)}"
 )
 
-
 # Keep all independent observations,
 # but only matched Cap/Cap-MC participants
 transition_long_df = transition_long_df.loc[
@@ -2643,7 +2999,7 @@ transition_long_df = transition_long_df.loc[
 # Cap:
 #   same ID across pain and control conditions
 #
-# ABP and CBP:
+# ncbp and CBP:
 #   unique IDs across independent groups
 # ------------------------------------------------------------
 transition_long_df["Subject_Model"] = np.where(
@@ -2660,7 +3016,7 @@ transition_long_df["Subject_Model"] = np.where(
 )
 
 # Fit one GEE model per directed transition
-transition_alteration_results = []
+transition_difference_results = []
 
 for from_state in cluster_names_target:
     for to_state in cluster_names_target:
@@ -2702,12 +3058,12 @@ for from_state in cluster_names_target:
 
             params = res.params.index.tolist()
 
-            abp_interaction_candidates = [
+            ncbp_interaction_candidates = [
                 parameter
                 for parameter in params
                 if (
                     'C(Pair, Treatment(reference="Cap"))'
-                    "[T.ABP]"
+                    "[T.nCBP]"
                     in parameter
                 )
                 and (
@@ -2735,20 +3091,20 @@ for from_state in cluster_names_target:
             ]
 
             if (
-                len(abp_interaction_candidates) != 1
+                len(ncbp_interaction_candidates) != 1
                 or
                 len(cbp_interaction_candidates) != 1
             ):
                 raise ValueError(
                     "Could not identify interaction terms. "
-                    f"ABP candidates="
-                    f"{abp_interaction_candidates}; "
+                    f"ncbp candidates="
+                    f"{ncbp_interaction_candidates}; "
                     f"CBP candidates="
                     f"{cbp_interaction_candidates}"
                 )
 
-            abp_interaction_name = (
-                abp_interaction_candidates[0]
+            ncbp_interaction_name = (
+                ncbp_interaction_candidates[0]
             )
 
             cbp_interaction_name = (
@@ -2823,31 +3179,31 @@ for from_state in cluster_names_target:
                     "Converged": True,
                 }
 
-            transition_alteration_results.append(
+            transition_difference_results.append(
                 run_transition_contrast(
                     {
-                        abp_interaction_name: 1
+                        ncbp_interaction_name: 1
                     },
-                    "ABP_minus_Cap_alteration"
+                    "ncbp_minus_Cap_difference"
                 )
             )
 
-            transition_alteration_results.append(
+            transition_difference_results.append(
                 run_transition_contrast(
                     {
                         cbp_interaction_name: 1
                     },
-                    "CBP_minus_Cap_alteration"
+                    "CBP_minus_Cap_difference"
                 )
             )
 
-            transition_alteration_results.append(
+            transition_difference_results.append(
                 run_transition_contrast(
                     {
-                        abp_interaction_name: 1,
+                        ncbp_interaction_name: 1,
                         cbp_interaction_name: -1,
                     },
-                    "ABP_minus_CBP_alteration"
+                    "ncbp_minus_CBP_difference"
                 )
             )
 
@@ -2859,11 +3215,11 @@ for from_state in cluster_names_target:
             )
 
             for failed_contrast in [
-                "ABP_minus_Cap_alteration",
-                "CBP_minus_Cap_alteration",
-                "ABP_minus_CBP_alteration",
+                "ncbp_minus_Cap_difference",
+                "CBP_minus_Cap_difference",
+                "ncbp_minus_CBP_difference",
             ]:
-                transition_alteration_results.append({
+                transition_difference_results.append({
                     "From": from_state,
                     "To": to_state,
                     "Transition": transition_name,
@@ -2887,24 +3243,24 @@ for from_state in cluster_names_target:
                     "Error": str(error),
                 })
 
-transition_alteration_df = pd.DataFrame(
-    transition_alteration_results
+transition_difference_df = pd.DataFrame(
+    transition_difference_results
 )
 
-# FDR correction across all 60 transition contrasts
-transition_alteration_df["p_fdr"] = np.nan
-transition_alteration_df["significant_fdr"] = 0
+# correction across all 60 transition contrasts
+transition_difference_df["p_corrected"] = np.nan
+transition_difference_df["sig_corrected"] = 0
 
 valid = np.isfinite(
-    transition_alteration_df[
+    transition_difference_df[
         "p_value"
     ].to_numpy(dtype=float)
 )
 
 if valid.sum() > 0:
 
-    reject, p_fdr, _, _ = multipletests(
-        transition_alteration_df.loc[
+    reject, p_corrected, _, _ = multipletests(
+        transition_difference_df.loc[
             valid,
             "p_value"
         ],
@@ -2912,56 +3268,56 @@ if valid.sum() > 0:
         method="fdr_bh"
     )
 
-    transition_alteration_df.loc[
+    transition_difference_df.loc[
         valid,
-        "p_fdr"
-    ] = p_fdr
+        "p_corrected"
+    ] = p_corrected
 
-    transition_alteration_df.loc[
+    transition_difference_df.loc[
         valid,
-        "significant_fdr"
+        "sig_corrected"
     ] = reject.astype(int)
 
 else:
     print(
-        "[WARN] No valid p-values available "
-        "for FDR correction."
+        "[WARN] No valid p_values available "
+        "for correction."
     )
 
-transition_alteration_df["Significant"] = np.where(
-    transition_alteration_df[
-        "significant_fdr"
+transition_difference_df["Significant"] = np.where(
+    transition_difference_df[
+        "sig_corrected"
     ] == 1,
-    "Yes (FDR)",
+    "Yes (corrected)",
     "No"
 )
 
 contrast_order = [
-    "ABP_minus_Cap_alteration",
-    "CBP_minus_Cap_alteration",
-    "ABP_minus_CBP_alteration",
+    "ncbp_minus_Cap_difference",
+    "CBP_minus_Cap_difference",
+    "ncbp_minus_CBP_difference",
 ]
 
-transition_alteration_df["From"] = pd.Categorical(
-    transition_alteration_df["From"],
+transition_difference_df["From"] = pd.Categorical(
+    transition_difference_df["From"],
     categories=cluster_names_target,
     ordered=True
 )
 
-transition_alteration_df["To"] = pd.Categorical(
-    transition_alteration_df["To"],
+transition_difference_df["To"] = pd.Categorical(
+    transition_difference_df["To"],
     categories=cluster_names_target,
     ordered=True
 )
 
-transition_alteration_df["Contrast"] = pd.Categorical(
-    transition_alteration_df["Contrast"],
+transition_difference_df["Contrast"] = pd.Categorical(
+    transition_difference_df["Contrast"],
     categories=contrast_order,
     ordered=True
 )
 
-transition_alteration_df = (
-    transition_alteration_df
+transition_difference_df = (
+    transition_difference_df
     .sort_values(
         [
             "Contrast",
@@ -2980,10 +3336,10 @@ transition_long_df.to_csv(
     index=False
 )
 
-transition_alteration_df.to_csv(
+transition_difference_df.to_csv(
     opj(
         comparison_dir,
-        "GEE_transition_across_pair_alteration_contrasts.csv"
+        "GEE_transition_across_pair_difference_contrasts.csv"
     ),
     index=False
 )
@@ -2992,7 +3348,7 @@ transition_alteration_df.to_csv(
 # -------------------Plot heatmaps of GEE difference-of-differences contrasts-------------------
 
 # Significance stars
-def fdr_star(p):
+def pcorr_star(p):
     if pd.isna(p):
         return ""
     elif p < 0.001:
@@ -3003,7 +3359,7 @@ def fdr_star(p):
         return "*"
     return ""
 
-gee_transition_heat_df = transition_alteration_df.copy()
+gee_transition_heat_df = transition_difference_df.copy()
 
 if "Converged" in gee_transition_heat_df.columns:
     gee_transition_heat_df = gee_transition_heat_df.loc[
@@ -3021,7 +3377,7 @@ required_columns = [
     "Contrast",
     "estimate_difference_of_differences",
     "z_value",
-    "p_fdr",
+    "p_corrected",
 ]
 
 missing_columns = [
@@ -3036,14 +3392,14 @@ if missing_columns:
     )
 
 contrast_labels = {
-    "ABP_minus_Cap_alteration":
-        "ABP alteration − Cap alteration",
+    "ncbp_minus_Cap_difference":
+        "ncbp difference − Cap difference",
 
-    "CBP_minus_Cap_alteration":
-        "CBP alteration − Cap alteration",
+    "CBP_minus_Cap_difference":
+        "CBP difference − Cap difference",
 
-    "ABP_minus_CBP_alteration":
-        "ABP alteration − CBP alteration",
+    "ncbp_minus_CBP_difference":
+        "ncbp difference − CBP difference",
 }
 
 gee_transition_heat_df["Contrast_label"] = (
@@ -3056,9 +3412,9 @@ gee_transition_heat_df["Contrast_label"] = (
 )
 
 contrast_order = [
-    "ABP alteration − Cap alteration",
-    "CBP alteration − Cap alteration",
-    "ABP alteration − CBP alteration",
+    "ncbp difference − Cap difference",
+    "CBP difference − Cap difference",
+    "ncbp difference − CBP difference",
 ]
 
 microstate_order = ["A", "B", "C", "D", "E"]
@@ -3113,7 +3469,7 @@ for contrast_label in contrast_order:
         contrast_df.pivot(
             index="From",
             columns="To",
-            values="p_fdr"
+            values="p_corrected"
         )
         .reindex(
             index=microstate_order,
@@ -3123,11 +3479,11 @@ for contrast_label in contrast_order:
 
     for state in microstate_order:
         z_mat.loc[state, state] = np.nan
-        estimate_mat.loc[state, state] = np.nan
+        # estimate_mat.loc[state, state] = np.nan
         p_mat.loc[state, state] = np.nan
 
     z_mats[contrast_label] = z_mat
-    estimate_mats[contrast_label] = estimate_mat
+    # estimate_mats[contrast_label] = estimate_mat
     p_mats[contrast_label] = p_mat
 
 all_z_values = np.concatenate([
@@ -3162,7 +3518,7 @@ sns.set_theme(
 fig, axes = plt.subplots(
     nrows=1,
     ncols=len(contrast_order),
-    figsize=(18, 6.5),
+    figsize=(18, 6),
     sharex=True,
     sharey=True
 )
@@ -3172,7 +3528,7 @@ if len(contrast_order) == 1:
 
 
 fig.subplots_adjust(
-    left=0.07,
+    left=0.14,
     right=0.90,
     bottom=0.15,
     top=0.82,
@@ -3283,7 +3639,7 @@ for i, contrast_label in enumerate(
             #     col
             # ]
 
-            p_fdr = p_values[
+            p_corrected = p_values[
                 row,
                 col
             ]
@@ -3307,14 +3663,14 @@ for i, contrast_label in enumerate(
                 f"{z_value:+.3f}",
                 ha="center",
                 va="center",
-                fontsize=16,
+                fontsize=18,
                 color=text_color,
                 zorder=4
             )
 
 
-            star = fdr_star(
-                p_fdr
+            star = pcorr_star(
+                p_corrected
             )
 
             if star:
@@ -3346,18 +3702,19 @@ for i, contrast_label in enumerate(
     ax.set_title(
         contrast_label,
         fontsize=20,
-        pad=14
+        pad=14,
+        fontweight="bold"
     )
 
     ax.set_xlabel(
         "To",
-        fontsize=20
+        fontsize=22
     )
 
     if i == 0:
         ax.set_ylabel(
             "From",
-            fontsize=20
+            fontsize=22
         )
     else:
         ax.set_ylabel("")
@@ -3368,7 +3725,7 @@ for i, contrast_label in enumerate(
 
     ax.tick_params(
         axis="both",
-        labelsize=18,
+        labelsize=20,
         length=4
     )
 
@@ -3386,20 +3743,20 @@ cbar = axes[-1].collections[0].colorbar
 
 cbar.set_label(
     "Signed GEE z statistic",
-    fontsize=20,
+    fontsize=22,
     labelpad=12
 )
 
 cbar.ax.tick_params(
-    labelsize=18
+    labelsize=20
 )
 
 fig.suptitle(
     (
         "Across-pain-model differences in "
-        "transition-probability alterations"
+        "transition probability"
     ),
-    fontsize=20,
+    fontsize=22,
     fontweight="bold",
     y=0.96
 )
@@ -3407,7 +3764,7 @@ fig.suptitle(
 fig.savefig(
     opj(
         comparison_dir,
-        "GEE_transition_across_pair_alteration_heatmap.svg"
+        "GEE_transition_across_pair_difference_heatmap.svg"
     ),
     dpi=600,
     format="svg",
@@ -3455,7 +3812,7 @@ df.loc[is_cap, "Subject_Model"] = df.loc[is_cap, "Subject_Num"]
 
 # Create condition label
 df["Condition"] = np.where(
-    df["Group"].isin(["ABP", "Cap", "CBP"]),
+    df["Group"].isin(["nCBP", "Cap", "CBP"]),
     "Pain",
     "Control"
 )
@@ -3471,11 +3828,11 @@ df.to_csv(
     index=False
 )
 
-# Run omnibus mixed ANOVA for each metric in independent_pairs (ABP vs ABP-MC, CBP vs CBP-MC)
+# Run omnibus mixed ANOVA for each metric in independent_pairs (nCBP vs nCBP-MC, CBP vs CBP-MC)
 omnibus_results = []
 
 independent_pairs = {
-    "ABP_vs_ABP-MC": ["ABP", "ABP-MC"],
+    "nCBP_vs_nCBP-MC": ["nCBP", "nCBP-MC"],
     "CBP_vs_CBP-MC": ["CBP", "CBP-MC"],
 }
 
@@ -3513,7 +3870,7 @@ for comparison, groups in independent_pairs.items():
                 "Comparison": comparison,
                 "Metric": metric,
                 "Source": "FAILED",
-                "p-unc": np.nan,
+                "p_unc": np.nan,
                 "Error": str(e)
             }]))
             print(f"[WARN] failed {comparison}, {metric}: {e}")
@@ -3570,7 +3927,7 @@ for metric in metrics:
             "Comparison": "Cap_vs_Cap-MC",
             "Metric": metric,
             "Source": "FAILED",
-            "p-unc": np.nan,
+            "p_unc": np.nan,
             "Error": str(e)
         }]))
         print(f"[WARN] failed Cap, {metric}: {e}")
@@ -3578,16 +3935,16 @@ for metric in metrics:
         
 omnibus_df = pd.concat(omnibus_results, ignore_index=True)
 
-# Useing corrected p if available; otherwise p-unc
-if "p-GG-corr" in omnibus_df.columns:
-    omnibus_df["p_value_for_fdr"] = omnibus_df["p-GG-corr"].fillna(omnibus_df["p-unc"])
+# Useing corrected p if available; otherwise p_unc
+if "p_GG_corr" in omnibus_df.columns:
+    omnibus_df["p_value_for_corr"] = omnibus_df["p_GG_corr"].fillna(omnibus_df["p_unc"])
 else:
-    omnibus_df["p_value_for_fdr"] = omnibus_df["p-unc"]
+    omnibus_df["p_value_for_corr"] = omnibus_df["p_unc"]
 
-omnibus_df["p_fdr"] = np.nan
-omnibus_df["significant_fdr"] = 0
+omnibus_df["p_corrected"] = np.nan
+omnibus_df["sig_corrected"] = 0
 
-# Only FDR-correct group/condition-relevant omnibus effects
+# Only correct group/condition-relevant omnibus effects
 group_related_sources = [
     "Group",
     "Interaction",
@@ -3602,13 +3959,13 @@ for comparison, idx in omnibus_df.groupby("Comparison").groups.items():
     idx = omnibus_df.loc[idx].index
     idx_group_related = idx[omnibus_df.loc[idx, "group_related_test"]]
 
-    pvals = omnibus_df.loc[idx_group_related, "p_value_for_fdr"].to_numpy()
+    pvals = omnibus_df.loc[idx_group_related, "p_value_for_corr"].to_numpy()
     valid = np.isfinite(pvals)
 
     if valid.sum() == 0:
         continue
 
-    reject, p_fdr = pg.multicomp(
+    reject, p_corrected = pg.multicomp(
         pvals[valid],
         alpha=0.05,
         method="fdr_bh"
@@ -3616,12 +3973,12 @@ for comparison, idx in omnibus_df.groupby("Comparison").groups.items():
 
     valid_idx = idx_group_related[valid]
 
-    omnibus_df.loc[valid_idx, "p_fdr"] = p_fdr
-    omnibus_df.loc[valid_idx, "significant_fdr"] = reject.astype(int)
+    omnibus_df.loc[valid_idx, "p_corrected"] = p_corrected
+    omnibus_df.loc[valid_idx, "sig_corrected"] = reject.astype(int)
 
 omnibus_df["Significant"] = np.where(
-    omnibus_df["significant_fdr"] == 1,
-    "Yes (FDR)",
+    omnibus_df["sig_corrected"] == 1,
+    "Yes (corrected)",
     "No"
 )
 
@@ -3634,10 +3991,10 @@ omnibus_df.to_csv(
 posthoc_results = []
 
 comparison_specs = {
-    "ABP_vs_ABP-MC": {
-        "groups": ["ABP", "ABP-MC"],
-        "pain": "ABP",
-        "control": "ABP-MC",
+    "nCBP_vs_nCBP-MC": {
+        "groups": ["nCBP", "nCBP-MC"],
+        "pain": "nCBP",
+        "control": "nCBP-MC",
         "paired": False,
     },
     "Cap_vs_Cap-MC": {
@@ -3720,17 +4077,17 @@ for comparison, spec in comparison_specs.items():
                 "mean_diff_pain_minus_control": np.mean(x) - np.mean(y),
                 "t_value": stats["T"].iloc[0],
                 "dof": stats["dof"].iloc[0],
-                "p_value": stats["p-val"].iloc[0],
-                "cohen_d": stats["cohen-d"].iloc[0],
-                "CI95%": stats["CI95%"].iloc[0],
+                "p_value": stats["p_val"].iloc[0],
+                "cohen_d": stats["cohen_d"].iloc[0],
+                "CI95%": stats["CI95"].iloc[0],
             })
 
 posthoc_df = pd.DataFrame(posthoc_results)
 
-posthoc_df["p_fdr"] = np.nan
-posthoc_df["significant_fdr"] = 0
+posthoc_df["p_corrected"] = np.nan
+posthoc_df["sig_corrected"] = 0
 
-# FDR within each comparison across metrics × microstates
+# correction within each comparison across metrics × microstates
 for comparison, idx in posthoc_df.groupby("Comparison").groups.items():
 
     pvals = posthoc_df.loc[idx, "p_value"].to_numpy()
@@ -3739,19 +4096,19 @@ for comparison, idx in posthoc_df.groupby("Comparison").groups.items():
     if valid.sum() == 0:
         continue
 
-    reject, p_fdr = pg.multicomp(
+    reject, p_corrected = pg.multicomp(
         pvals[valid],
         alpha=0.05,
         method="fdr_bh"
     )
 
     valid_idx = posthoc_df.loc[idx].index[valid]
-    posthoc_df.loc[valid_idx, "p_fdr"] = p_fdr
-    posthoc_df.loc[valid_idx, "significant_fdr"] = reject.astype(int)
+    posthoc_df.loc[valid_idx, "p_corrected"] = p_corrected
+    posthoc_df.loc[valid_idx, "sig_corrected"] = reject.astype(int)
 
 posthoc_df["Significant"] = np.where(
-    posthoc_df["significant_fdr"] == 1,
-    "Yes (FDR)",
+    posthoc_df["sig_corrected"] == 1,
+    "Yes (corrected)",
     "No"
 )
 
@@ -3766,13 +4123,9 @@ print(posthoc_df)
 # -------------------Plot the heatmap for each group comparison-------------------
 
 # Standardized temporal microstate heatmap
-from matplotlib.patches import Rectangle
-posthoc_df = pd.read_csv(
-    opj(comparison_dir, "NHST_temporal_posthoc.csv")
-)
 heat_df = posthoc_df.copy()
 
-def fdr_star(p):
+def pcorr_star(p):
     if pd.isna(p):
         return ""
     elif p < 0.001:
@@ -3794,7 +4147,7 @@ heat_df["signed_cohen_d"] = (
 
 comparison_labels = {
     "Cap_vs_Cap-MC": "Cap − Cap-MC",
-    "ABP_vs_ABP-MC": "ABP − ABP-MC",
+    "nCBP_vs_nCBP-MC": "nCBP − nCBP-MC",
     "CBP_vs_CBP-MC": "CBP − CBP-MC",
 }
 
@@ -3808,17 +4161,11 @@ heat_df["Comparison_label"] = (
 
 comparison_order = [
     "Cap − Cap-MC",
-    "ABP − ABP-MC",
+    "nCBP − nCBP-MC",
     "CBP − CBP-MC",
 ]
 
-microstate_order = [
-    "A",
-    "B",
-    "C",
-    "D",
-    "E",
-]
+microstate_order = ["A", "B", "C", "D", "E"]
 
 metric_specs = [
     ("GEV (proportion)", "GEV"),
@@ -3852,7 +4199,7 @@ for metric_name, _ in metric_specs:
         metric_df.pivot(
             index="Comparison_label",
             columns="Microstate",
-            values="p_fdr"
+            values="p_corrected"
         )
         .reindex(
             index=comparison_order,
@@ -3877,7 +4224,7 @@ sns.set_theme(
 fig, axes = plt.subplots(
     nrows=1,
     ncols=len(metric_specs),
-    figsize=(20, 6.5),
+    figsize=(20, 6),
     sharex=True,
     sharey=True
 )
@@ -3965,7 +4312,7 @@ for i, (metric_name, metric_title) in enumerate(
                 col
             ]
 
-            p_fdr = p_values[
+            p_corrected = p_values[
                 row,
                 col
             ]
@@ -3994,8 +4341,8 @@ for i, (metric_name, metric_title) in enumerate(
             )
 
 
-            star = fdr_star(
-                p_fdr
+            star = pcorr_star(
+                p_corrected
             )
 
             if star:
@@ -4019,20 +4366,21 @@ for i, (metric_name, metric_title) in enumerate(
                         1,
                         fill=False,
                         edgecolor="black",
-                        linewidth=1.8,
-                        zorder=5
+                        linewidth=1.0,
+                        zorder=3
                     )
                 )
 
     ax.set_title(
         metric_title,
-        fontsize=20,
-        pad=14
+        fontsize=22,
+        pad=14,
+        fontweight="bold"
     )
 
     ax.set_xlabel(
         "Microstate",
-        fontsize=20
+        fontsize=22
     )
 
     if i == 0:
@@ -4040,7 +4388,7 @@ for i, (metric_name, metric_title) in enumerate(
         ax.set_yticklabels(
             comparison_order,
             rotation=0,
-            fontsize=18
+            fontsize=22
         )
     else:
         ax.set_ylabel("")
@@ -4051,7 +4399,7 @@ for i, (metric_name, metric_title) in enumerate(
 
     ax.tick_params(
         axis="both",
-        labelsize=18,
+        labelsize=20,
         length=4
     )
 
@@ -4064,17 +4412,17 @@ cbar = axes[-1].collections[0].colorbar
 
 cbar.set_label(
     "Signed Cohen's d",
-    fontsize=20,
+    fontsize=22,
     labelpad=12
 )
 
 cbar.ax.tick_params(
-    labelsize=18
+    labelsize=20
 )
 
 fig.suptitle(
-    "Temporal microstate alterations across pain models",
-    fontsize=20,
+    "Temporal microstate differences between pain and matched control",
+    fontsize=22,
     fontweight="bold",
     y=0.96
 )
@@ -4093,7 +4441,7 @@ fig.savefig(
 plt.close(fig)
 
 # %%
-#-------------------Across-pair comparison of pain-control alterations-------------------
+#-------------------Across-pair comparison of pain-control differences-------------------
 # GEE difference-of-differences analysis
 temporal_long_all= pd.read_csv(
     opj(
@@ -4139,8 +4487,8 @@ def scalar(x):
 pair_map = {
     "Cap": "Cap",
     "Cap-MC": "Cap",
-    "ABP": "ABP",
-    "ABP-MC": "ABP",
+    "nCBP": "nCBP",
+    "nCBP-MC": "nCBP",
     "CBP": "CBP",
     "CBP-MC": "CBP",
 }
@@ -4148,8 +4496,8 @@ pair_map = {
 condition_map = {
     "Cap": "Pain",
     "Cap-MC": "Control",
-    "ABP": "Pain",
-    "ABP-MC": "Control",
+    "nCBP": "Pain",
+    "nCBP-MC": "Control",
     "CBP": "Pain",
     "CBP-MC": "Control",
 }
@@ -4161,7 +4509,7 @@ df_alt = df_alt.dropna(subset=["Pair", "Condition"]).copy()
 
 df_alt["Pair"] = pd.Categorical(
     df_alt["Pair"],
-    categories=["Cap", "ABP", "CBP"],  # Cap is reference
+    categories=["Cap", "nCBP", "CBP"],  # Cap is reference
     ordered=True
 )
 
@@ -4192,7 +4540,7 @@ df_alt = df_alt.loc[
 
 # Subject IDs
 # Cap: same subject ID for Pain/Control
-# ABP/CBP: unique IDs because groups are independent
+# ncbp/CBP: unique IDs because groups are independent
 df_alt["Subject_Model"] = np.where(
     df_alt["Pair"] == "Cap",
     "Cap_" + df_alt["Subject_Num"].astype(str),
@@ -4204,7 +4552,7 @@ df_alt["Subject_Model"] = np.where(
 )
 
 # Fit GEE models and extract difference-of-differences contrasts
-alteration_results = []
+difference_results = []
 
 for metric in metrics:
     for microstate in cluster_names_target:
@@ -4239,9 +4587,9 @@ for metric in metrics:
             for p in params:
                 print("   ", p)
 
-            abp_int_candidates = [
+            ncbp_int_candidates = [
                 p for p in params
-                if 'C(Pair, Treatment(reference="Cap"))[T.ABP]' in p
+                if 'C(Pair, Treatment(reference="Cap"))[T.nCBP]' in p
                 and 'C(Condition, Treatment(reference="Control"))[T.Pain]' in p
                 and ":" in p
             ]
@@ -4253,14 +4601,14 @@ for metric in metrics:
                 and ":" in p
             ]
 
-            if len(abp_int_candidates) != 1 or len(cbp_int_candidates) != 1:
+            if len(ncbp_int_candidates) != 1 or len(cbp_int_candidates) != 1:
                 raise ValueError(
                     f"Could not identify interaction terms. "
-                    f"ABP candidates={abp_int_candidates}, "
+                    f"ncbp candidates={ncbp_int_candidates}, "
                     f"CBP candidates={cbp_int_candidates}"
                 )
 
-            abp_int_name = abp_int_candidates[0]
+            ncbp_int_name = ncbp_int_candidates[0]
             cbp_int_name = cbp_int_candidates[0]
 
             def run_contrast(weights_dict, label):
@@ -4286,35 +4634,35 @@ for metric in metrics:
                 }
 
             # Since Cap is reference:
-            # ABP_minus_Cap = ABP interaction
+            # ncbp_minus_Cap = ncbp interaction
             # CBP_minus_Cap = CBP interaction
-            # ABP_minus_CBP = ABP interaction - CBP interaction
+            # ncbp_minus_CBP = ncbp interaction - CBP interaction
 
-            alteration_results.append(
+            difference_results.append(
                 run_contrast(
-                    {abp_int_name: 1},
-                    "ABP_minus_Cap_alteration"
+                    {ncbp_int_name: 1},
+                    "nCBP_minus_Cap_difference"
                 )
             )
 
-            alteration_results.append(
+            difference_results.append(
                 run_contrast(
                     {cbp_int_name: 1},
-                    "CBP_minus_Cap_alteration"
+                    "CBP_minus_Cap_difference"
                 )
             )
 
-            alteration_results.append(
+            difference_results.append(
                 run_contrast(
-                    {abp_int_name: 1, cbp_int_name: -1},
-                    "ABP_minus_CBP_alteration"
+                    {ncbp_int_name: 1, cbp_int_name: -1},
+                    "nCBP_minus_CBP_difference"
                 )
             )
 
         except Exception as e:
             print(f"[WARN] failed: {metric}, {microstate}: {e}")
 
-            alteration_results.append({
+            difference_results.append({
                 "Metric": metric,
                 "Microstate": microstate,
                 "Contrast": "FAILED",
@@ -4329,57 +4677,41 @@ for metric in metrics:
             })
 
 
-alteration_df = pd.DataFrame(alteration_results)
+difference_df = pd.DataFrame(difference_results)
 
-# FDR correction
-alteration_df["p_fdr"] = np.nan
-alteration_df["significant_fdr"] = 0
+# correction
+difference_df["p_corrected"] = np.nan
+difference_df["sig_corrected"] = 0
 
-valid = np.isfinite(alteration_df["p_value"].to_numpy())
+valid = np.isfinite(difference_df["p_value"].to_numpy())
 
 if valid.sum() > 0:
-    reject, p_fdr, _, _ = multipletests(
-        alteration_df.loc[valid, "p_value"],
+    reject, p_corrected, _, _ = multipletests(
+        difference_df.loc[valid, "p_value"],
         alpha=0.05,
         method="fdr_bh"
     )
 
-    alteration_df.loc[valid, "p_fdr"] = p_fdr
-    alteration_df.loc[valid, "significant_fdr"] = reject.astype(int)
+    difference_df.loc[valid, "p_corrected"] = p_corrected
+    difference_df.loc[valid, "sig_corrected"] = reject.astype(int)
 else:
-    print("[WARN] No valid p-values available for FDR correction.")
+    print("[WARN] No valid p_values available for correction.")
 
-alteration_df["Significant"] = np.where(
-    alteration_df["significant_fdr"] == 1,
-    "Yes (FDR)",
+difference_df["Significant"] = np.where(
+    difference_df["sig_corrected"] == 1,
+    "Yes (corrected)",
     "No"
 )
 
-alteration_df.to_csv(
-    opj(comparison_dir, "GEE_temporal_across_pair_alteration_contrasts.csv"),
+difference_df.to_csv(
+    opj(comparison_dir, "GEE_temporal_across_pair_difference_contrasts.csv"),
     index=False
 )
 
 # %%
 # -------------------Heatmap of across-pair GEE difference-of-differences results-------------------
 
-basepath = Path.cwd()
-
-comparison_dir = (
-    basepath
-    / "derivatives"
-    / "GROUP_COMPARISION"
-    / "microstate_new"
-)
-
-alteration_df = pd.read_csv(
-    opj(
-        comparison_dir,
-        "GEE_temporal_across_pair_alteration_contrasts.csv"
-    )
-)
-
-def fdr_star(p):
+def pcorr_star(p):
     if pd.isna(p):
         return ""
     elif p < 0.001:
@@ -4390,7 +4722,7 @@ def fdr_star(p):
         return "*"
     return ""
 
-gee_heat_df = alteration_df.copy()
+gee_heat_df = difference_df.copy()
 
 gee_heat_df = gee_heat_df.loc[
     gee_heat_df["Contrast"] != "FAILED"
@@ -4407,7 +4739,7 @@ required_columns = [
     "Contrast",
     "estimate_difference_of_differences",
     "z_or_t_value",
-    "p_fdr",
+    "p_corrected",
 ]
 
 missing_columns = [
@@ -4422,14 +4754,14 @@ if missing_columns:
     )
 
 contrast_labels = {
-    "ABP_minus_Cap_alteration":
-        "ABP alteration − Cap alteration",
+    "nCBP_minus_Cap_difference":
+        "nCBP difference − Cap difference",
 
-    "CBP_minus_Cap_alteration":
-        "CBP alteration − Cap alteration",
+    "CBP_minus_Cap_difference":
+        "CBP difference − Cap difference",
 
-    "ABP_minus_CBP_alteration":
-        "ABP alteration − CBP alteration",
+    "nCBP_minus_CBP_difference":
+        "nCBP difference − CBP difference",
 }
 
 gee_heat_df["Contrast_label"] = (
@@ -4439,18 +4771,12 @@ gee_heat_df["Contrast_label"] = (
 )
 
 contrast_order = [
-    "ABP alteration − Cap alteration",
-    "CBP alteration − Cap alteration",
-    "ABP alteration − CBP alteration",
+    "nCBP difference − Cap difference",
+    "CBP difference − Cap difference",
+    "nCBP difference − CBP difference",
 ]
 
-microstate_order = [
-    "A",
-    "B",
-    "C",
-    "D",
-    "E",
-]
+microstate_order = ["A", "B", "C", "D", "E"]
 
 metric_specs = [
     ("GEV (proportion)", "GEV"),
@@ -4497,7 +4823,7 @@ for metric_name, _ in metric_specs:
         metric_df.pivot(
             index="Contrast_label",
             columns="Microstate",
-            values="p_fdr"
+            values="p_corrected"
         )
         .reindex(
             index=contrast_order,
@@ -4543,7 +4869,7 @@ sns.set_theme(
 fig, axes = plt.subplots(
     nrows=1,
     ncols=len(metric_specs),
-    figsize=(20, 6.4),
+    figsize=(20, 6),
     sharex=True,
     sharey=True
 )
@@ -4625,12 +4951,9 @@ for i, (metric_name, metric_title) in enumerate(
             len(microstate_order)
         ):
 
-            z_value = z_values[
-                row,
-                col
-            ]
+            z_value = round(z_values[row, col], 2)
 
-            p_fdr = p_values[
+            p_corrected = p_values[
                 row,
                 col
             ]
@@ -4656,8 +4979,8 @@ for i, (metric_name, metric_title) in enumerate(
                 zorder=4
             )
 
-            star = fdr_star(
-                p_fdr
+            star = pcorr_star(
+                p_corrected
             )
 
             if star:
@@ -4689,12 +5012,13 @@ for i, (metric_name, metric_title) in enumerate(
     ax.set_title(
         metric_title,
         fontsize=20,
-        pad=14
+        pad=14,
+        fontweight="bold"
     )
 
     ax.set_xlabel(
         "Microstate",
-        fontsize=20
+        fontsize=22
     )
 
     if i == 0:
@@ -4702,7 +5026,7 @@ for i, (metric_name, metric_title) in enumerate(
         ax.set_yticklabels(
             contrast_order,
             rotation=0,
-            fontsize=18
+            fontsize=22
         )
     else:
         ax.set_ylabel("")
@@ -4713,7 +5037,7 @@ for i, (metric_name, metric_title) in enumerate(
 
     ax.tick_params(
         axis="both",
-        labelsize=18,
+        labelsize=20,
         length=4
     )
 
@@ -4726,20 +5050,20 @@ cbar = axes[-1].collections[0].colorbar
 
 cbar.set_label(
     "Signed GEE z statistic",
-    fontsize=20,
+    fontsize=22,
     labelpad=12
 )
 
 cbar.ax.tick_params(
-    labelsize=18
+    labelsize=20
 )
 
 fig.suptitle(
     (
         "Across-pain-model differences in "
-        "temporal microstate alterations"
+        "temporal microstate metrics"
     ),
-    fontsize=20,
+    fontsize=22,
     fontweight="bold",
     y=0.96
 )
@@ -4747,7 +5071,7 @@ fig.suptitle(
 fig.savefig(
     opj(
         comparison_dir,
-        "GEE_across_pair_alteration_heatmap.svg"
+        "GEE_across_pair_difference_heatmap.svg"
     ),
     dpi=600,
     format="svg",
@@ -4757,38 +5081,24 @@ fig.savefig(
 plt.close(fig)
 
 # %%
-# -------------------Regression analysis of microstate alterations vs. pain intensity-------------------
+# -------------------Regression analysis of microstate differences vs. pain intensity-------------------
 
 # Derivative paths for each group
 group_dirs = {
-    "abp": "microstate_abp",
+    "ncbp": "microstate_ncbp",
     "cap": "microstate_cap",
     "cbp": "microstate_cbp",
 }
 
-derivpath = {
-    group: basepath / "derivatives" / folder
-    for group, folder in group_dirs.items()
-}
-
-df_metrics_abp= pd.read_csv(opj(derivpath["abp"], "temporal_microstate_metrics_long.csv"))
-df_metrics_cap = pd.read_csv(opj(derivpath["cap"], "temporal_microstate_metrics_long_pooled.csv"))
-df_metrics_cbp = pd.read_csv(opj(derivpath["cbp"], "temporal_microstate_metrics_long.csv"))
+df_metrics_cap = pd.read_csv(opj(basepath, "derivatives", "microstate_cap", "temporal_microstate_metrics_long.csv"))
+df_metrics_ncbp= pd.read_csv(opj(basepath, "derivatives", "microstate_ncbp", "temporal_microstate_metrics_long.csv"))
+df_metrics_cbp = pd.read_csv(opj(basepath, "derivatives", "microstate_cbp", "temporal_microstate_metrics_long.csv"))
 
 # Prepare data for stats for aim 1 by adding pain rate info from demographics
-demo_abp = pd.read_csv(opj(basepath, "raw_data_abp", "demo_abp.csv"))
 demo_cap = pd.read_csv(opj(basepath, "raw_data_cap", "included_subjects_capact.csv"))
+demo_ncbp = pd.read_csv(opj(basepath, "raw_data_ncbp", "demo_ncbp.csv"))
 demo_cbp = pd.read_csv(opj(basepath, "raw_data_cbp", "demo_cbp.csv"))
 
-df_metrics_pain_abp = df_metrics_abp.merge(
-    demo_abp[["subject", "pain"]],
-    on="subject",
-    how="left"
-)
-df_metrics_pain_abp.to_csv(
-    opj(derivpath["abp"], "temporal_metrics_with_pain_abp.csv"),
-    index=False
-)
 
 df_metrics_pain_cap = df_metrics_cap.merge(
     demo_cap[["subject", "pain"]],
@@ -4796,7 +5106,17 @@ df_metrics_pain_cap = df_metrics_cap.merge(
     how="left"
 )
 df_metrics_pain_cap.to_csv(
-    opj(derivpath["cap"], "temporal_metrics_with_pain_cap.csv"),
+    opj(basepath, "derivatives", "microstate_cap", "temporal_metrics_with_pain_cap.csv"),
+    index=False
+)
+
+df_metrics_pain_ncbp = df_metrics_ncbp.merge(
+    demo_ncbp[["subject", "pain"]],
+    on="subject",
+    how="left"
+)
+df_metrics_pain_ncbp.to_csv(
+    opj(basepath, "derivatives", "microstate_ncbp", "temporal_metrics_with_pain_ncbp.csv"),
     index=False
 )
 
@@ -4806,7 +5126,7 @@ df_metrics_pain_cbp = df_metrics_cbp.merge(
     how="left"
 )
 df_metrics_pain_cbp.to_csv(
-    opj(derivpath["cbp"], "temporal_metrics_with_pain_cbp.csv"),
+    opj(basepath, "derivatives", "microstate_cbp", "temporal_metrics_with_pain_cbp.csv"),
     index=False
 )
 
@@ -4820,12 +5140,12 @@ metrics = [
 ]
 
 datasets = {
-    "ABP": {
-        "data": df_metrics_pain_abp.copy(),
-        "pain_col": "pain_x",
-    },
     "Cap": {
         "data": df_metrics_pain_cap.copy(),
+        "pain_col": "pain",
+    },
+    "nCBP": {
+        "data": df_metrics_pain_ncbp.copy(),
         "pain_col": "pain",
     },
     "CBP": {
@@ -4837,7 +5157,6 @@ datasets = {
 def qvar(column_name):
     """Quote dataframe column names for statsmodels formulas."""
     return f'Q("{column_name}")'
-
 
 def standardize(series):
     """Sample-standardize a numeric pandas Series."""
@@ -4950,9 +5269,9 @@ for pain_model, spec in datasets.items():
 
 pain_regression_df = pd.DataFrame(regression_results)
 
-# FDR correction within each pain model
-pain_regression_df["p_fdr"] = np.nan
-pain_regression_df["significant_fdr"] = 0
+# correction within each pain model
+pain_regression_df["p_corrected"] = np.nan
+pain_regression_df["sig_corrected"] = 0
 
 for pain_model, idx in pain_regression_df.groupby("PainModel").groups.items():
 
@@ -4967,12 +5286,12 @@ for pain_model, idx in pain_regression_df.groupby("PainModel").groups.items():
 
     if valid.sum() == 0:
         print(
-            f"[WARN] No valid p-values for FDR correction: "
+            f"[WARN] No valid p_values for correction: "
             f"{pain_model}"
         )
         continue
 
-    reject, p_fdr, _, _ = multipletests(
+    reject, p_corrected, _, _ = multipletests(
         pvals[valid],
         alpha=0.05,
         method="fdr_bh"
@@ -4982,22 +5301,22 @@ for pain_model, idx in pain_regression_df.groupby("PainModel").groups.items():
 
     pain_regression_df.loc[
         valid_idx,
-        "p_fdr"
-    ] = p_fdr
+        "p_corrected"
+    ] = p_corrected
 
     pain_regression_df.loc[
         valid_idx,
-        "significant_fdr"
+        "sig_corrected"
     ] = reject.astype(int)
 
 
 pain_regression_df["Significant"] = np.where(
-    pain_regression_df["significant_fdr"] == 1,
-    "Yes (FDR)",
+    pain_regression_df["sig_corrected"] == 1,
+    "Yes (corrected)",
     "No"
 )
 
-pain_model_order = ["ABP", "Cap", "CBP"]
+pain_model_order = ["nCBP", "Cap", "CBP"]
 
 pain_regression_df["PainModel"] = pd.Categorical(
     pain_regression_df["PainModel"],
@@ -5029,45 +5348,22 @@ print(f"\nSaved regression results:\n{comparison_dir}/OLS_metrics_pain_regressio
 # %%
 # -------------------Plot regression results for each pain model and microstate-------------------
 basepath = Path.cwd()
-comparison_dir = basepath / "derivatives" / "GROUP_COMPARISION" / "microstate_new"
-group_dirs = {
-    "cap": "microstate_cap",
-    "abp": "microstate_abp",
-    "cbp": "microstate_cbp",
-}
-
-derivpath = {
-    group: basepath / "derivatives" / folder
-    for group, folder in group_dirs.items()
-}
-
-df_metrics_pain_cap= pd.read_csv(
-    opj(derivpath["cap"], "temporal_metrics_with_pain_cap.csv"),
-)
-
-df_metrics_pain_abp= pd.read_csv(
-    opj(derivpath["abp"], "temporal_metrics_with_pain_abp.csv"),
-)
-
-df_metrics_pain_cbp= pd.read_csv(
-    opj(derivpath["cbp"], "temporal_metrics_with_pain_cbp.csv"),
-)
 
 # Make safe copies
 cap_df = df_metrics_pain_cap.copy()
-abp_df = df_metrics_pain_abp.copy()
+ncbp_df = df_metrics_pain_ncbp.copy()
 cbp_df = df_metrics_pain_cbp.copy()
 
 
 # Add group labels
 cap_df["Group"] = "Cap"
-abp_df["Group"] = "ABP"
+ncbp_df["Group"] = "nCBP"
 cbp_df["Group"] = "CBP"
 
 # Put in dict for plotting order
 group_dfs = {
     "Cap": cap_df,
-    "ABP": abp_df,
+    "nCBP": ncbp_df,
     "CBP": cbp_df,
 }
 
@@ -5082,7 +5378,7 @@ microstates = ["A", "B", "C", "D", "E"]
 
 group_colors = {
     "Cap": "#7b61c9",
-    "ABP": "#c95a5a",
+    "nCBP": "#c95a5a",
     "CBP": "#4f8fc7",
 }
 
@@ -5102,7 +5398,7 @@ for metric in metrics:
 
     fig, axes = plt.subplots(
         nrows=3,
-        ncols=5,
+        ncols=6,
         figsize=(22, 12),
         sharex=False,
         sharey=False
