@@ -10,14 +10,16 @@ The pipeline uses **MNE-Python**, **MNE-BIDS**, **PyPREP**, **ICLabel**, **Pycro
 
 The workflow supports six groups:
 
-- `ABP`: acute back pain
-- `ABP-MC`: matched controls for ABP
 - `Cap`: experimentally induced capsaicin pain
 - `Cap-MC`: matched controls for Cap
+  
+- `nCBP`: non-chronic back pain
+- `nCBP-MC`: matched controls for nCBP
+  
 - `CBP`: chronic back pain
 - `CBP-MC`: matched controls for CBP
 
-ABP, ABP-MC, CBP, and CBP-MC use group-specific templates. Cap and Cap-MC are backfitted using a shared pooled template.
+nCBP, nCBP-MC, CBP, and CBP-MC use group-specific templates. Cap and Cap-MC are backfitted using a shared pooled template.
 
 ---
 
@@ -117,36 +119,35 @@ The analysis includes:
 
 ```text
 project/
-├── raw_data_abp/
-├── raw_data_abphc/
+├── raw_data_ncbp/
+├── raw_data_ncbpmc/
 ├── raw_data_cap/
-├── raw_data_caphc/
+├── raw_data_capmc/
 ├── raw_data_cbp/
-├── raw_data_cbphc/
+├── raw_data_cbpmc/
 │
-├── preprocessing.py
-├── microstates.py
+├── 01_preprocessing.py
+├── 02_microstates.py
 │
 └── derivatives/
-    ├── preprocess_abp/
-    ├── preprocess_abphc/
+    ├── preprocess_ncbp/
+    ├── preprocess_ncbpmc/
     ├── preprocess_cap/
-    ├── preprocess_caphc/
+    ├── preprocess_capmc/
     ├── preprocess_cbp/
-    ├── preprocess_cbphc/
+    ├── preprocess_cbpmc/
     │
-    ├── microstate_abp/
-    ├── microstate_abphc/
+    ├── microstate_ncbp/
+    ├── microstate_ncbpmc/
     ├── microstate_cap/
-    ├── microstate_caphc/
-    ├── microstate_cap_caphc_pooled/
+    ├── microstate_capmc/
+    ├── microstate_cap_capmc_pooled/
     ├── microstate_cbp/
-    ├── microstate_cbphc/
+    ├── microstate_cbpmc/
     │
     └── GROUP_COMPARISION/
-        ├── preprocessing_microstste/
-        ├── microstate/
-        └── microstate_new/
+        ├── "PREPOCESSING_COMPARISON"/
+        └── "MICROSTATE_COMPARISON"/
 ```
 
 ---
