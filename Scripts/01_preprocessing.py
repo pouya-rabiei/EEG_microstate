@@ -516,8 +516,10 @@ GROUP_NAMES = {
 PALETTE_FOR_MICROSTATE = {
     "Cap": "#7b61c9",
     "Cap-MC": "#c6b7eb",
+    
     "ABP": "#c95a5a",
     "ABP-MC": "#e89a9a",
+    
     "CBP": "#4f8fc7",
     "CBP-MC": "#a9cbe8",
 }
@@ -525,6 +527,7 @@ PALETTE_FOR_MICROSTATE = {
 PALETTE_FOR_REORGANIZATION = {
         "ABP": "#D55E00",
         "ABP-MC": "#0072B2",
+    
         "CBP": "#E69F00",
         "CBP-MC": "#009E73",
     }
@@ -663,8 +666,7 @@ def run_microstate_group_qc():
     output_dir = (
         basepath
         / "derivatives"
-        / "GROUP_COMPARISON"
-        / "preprocessing_microstate"
+        / "PREPROCESSING_COMPARISON"
     )
 
     output_dir.mkdir(
