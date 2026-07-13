@@ -1,358 +1,859 @@
 # %%
-# Importing the necessary libraries
-import os 
+import traceback
+import numpy as np
+import pandas as pd
 from pathlib import Path
-from os.path import join as opj
-import matplotlib as rc
+from joblib import Parallel, delayed
+
+import seaborn as sns
 import matplotlib.pyplot as plt
 from matplotlib.ticker import MaxNLocator
-import seaborn as sns
-import pandas as pd
-import numpy as np
+
 import mne
-import traceback
 from mne_bids import BIDSPath, read_raw_bids
 from mne.preprocessing import ICA
-from mne.report import Report
-import mne_icalabel
 from mne_icalabel import label_components
+from mne.preprocessing import annotate_amplitude
+
 from pyprep.find_noisy_channels import NoisyChannels
+
 import pingouin as pg
 
-# %%
-# Define the path to the data and the derivatives
-basepath = Path.cwd()  
-
-datapath= basepath / "raw_data_abp"       
-
-derivpath = basepath /  "derivatives" / "preprocess_abp"
-derivpath.mkdir(parents=True, exist_ok=True)
+from scipy.stats import mannwhitneyu
 
 # %%
-# Inspect the subjects in the basepath 
-sub_ids = sorted(
-    d.name for d in datapath.iterdir()
-    if d.is_dir() and d.name.startswith("sub-")
-)
-
-print(sub_ids)
-print(f"\nNumber of subjects found: {len(sub_ids)}")
-
-# %%
-# Creat data frame to store the processing stats
-index = [sub_id.replace('sub-', 'sub-abp') for sub_id in sub_ids]
-
-process_stats = pd.DataFrame(
-    index=index,
-    columns=[
-        'n_bad_chans',
-        'n_interp_bads',
-        'n_removed_icas_total',
-        'ica_muscle_artifact',
-        'ica_eye_blink',
-        'ica_heart_beat',
-        'ica_line_noise',
-        'ica_channel_noise'
-    ]
-)
-process_stats = process_stats.rename_axis('subject')
-
-# %%
-##### Subject level preprocessing #####
-mne.set_log_level("ERROR") 
-
-log_file = opj(derivpath, "preprocessing_log_5s.txt")
-
-def log_message(msg):
-    with open(log_file, "a", encoding="utf-8") as f:
-        f.write(msg + "\n")
-
-for sub_id in sub_ids:
-    try:
-        print(f"Processing {sub_id}...")
-        log_message(f"\n=== Processing {sub_id} ===")
-        
-        sub_path = datapath / sub_id
-        sub_out = derivpath / sub_id.replace('sub-', 'sub-abp')
-        sub_out.mkdir(parents=True, exist_ok=True)
-        
-        sub_report = Report(
-            verbose=False,
-            subject=sub_id,
-            title=f'RestEEG report for participant {sub_id}'
-        )
-
-        bids_path = BIDSPath(
-            subject=sub_id.replace('sub-', ''),
-            task='rest',
-            session='pre',
-            datatype='eeg',
-            root=datapath
-        )
-
-        try:
-            raw = read_raw_bids(bids_path=bids_path)
-        except FileNotFoundError as e:
-            raise FileNotFoundError(f"{sub_id}: no session found") from e\
-            
-        drop_ch = [
-            ch for ch in [
-                'HEOG', 'VEOG', 'HEOGL', 'HEOGR', 'VEOGL', 'VEOGR',
-                'GSR', 'ECG', 'FCz', 'Iz', 'LE', 'RE', 'Ne', 'Ma',
-                'DIN1', 'RSTR', 'STRT', 't001', 't002', 't003', 't004', 't005', 'END+'
-            ]
-            if ch in raw.ch_names
-        ]
-        if drop_ch:
-            raw.drop_channels(drop_ch, on_missing='ignore')
-
-        raw.crop(tmin=0, tmax=300) if raw.times[-1] > 300 else None
-        log_message(f"{sub_id}: duration = {raw.times[-1]:.2f} sec")
-
-        montage = mne.channels.make_standard_montage('standard_1020')
-        missing_from_montage = [ch for ch in raw.ch_names if ch not in montage.ch_names]
-        if missing_from_montage:
-            log_message(f"{sub_id}: channels not in montage: {missing_from_montage}")
-        raw.set_montage(montage)
-
-        raw.load_data()
-        raw.notch_filter(freqs=[60]) 
-        raw.filter(l_freq=1, h_freq=100)
-        raw.resample(250)
-
-        noisy_detector = NoisyChannels(raw)
-        noisy_detector.find_all_bads(ransac=True)
-        raw.info['bads'] = sorted(set(raw.info['bads'] + noisy_detector.get_bads()))
-
-        process_stats.loc[f"{sub_id.replace('sub-', 'sub-abp')}", 'n_bad_chans'] = len(raw.info['bads'])
-        log_message(f"{sub_id}: number of bad channels = {len(raw.info['bads'])}")
-        sub_report.add_html(
-            '<subject_id>Number of bad channels: '
-            + str(len(raw.info['bads']))
-            + '</subject_id>',
-            section='RestEEG',
-            title='Bad channels'
-        )
-
-        raw.set_eeg_reference('average', projection=False)
-
-        raw_ica = raw.copy()
-        trained_events_for_ica = mne.make_fixed_length_events(raw_ica, id=1, duration=5)
-
-        trained_epochs_for_ica = mne.Epochs(
-            raw_ica,
-            trained_events_for_ica,
-            tmin=0,
-            tmax=5,
-            baseline=None,
-            reject=dict(eeg=300e-6),
-            flat=dict(eeg=1e-6),
-            reject_by_annotation=True,
-            preload=True,
-            verbose=False
-        )
-        
-        log_message(f"{sub_id}: ICA epochs kept = {len(trained_epochs_for_ica)}")
-        
-        ica = ICA(method='infomax', fit_params=dict(extended=True), random_state=42)
-        ica.fit(trained_epochs_for_ica)
-        ica.plot_components(show=False)
-        ica_labels = label_components(trained_epochs_for_ica, ica, method='iclabel')
-
-        artifact_classes = {
-            'muscle artifact',
-            'eye blink',
-            'heart beat',
-            'line noise',
-            'channel noise',
-        }
-
-        ica_df = pd.DataFrame({
-            'component': np.arange(len(ica_labels['labels'])),
-            'label': ica_labels['labels'],
-            'probability': ica_labels['y_pred_proba']
-        })
-
-        ica_df['rejected'] = (
-            ica_df['label'].isin(artifact_classes) &
-            (ica_df['probability'] > 0.80)  # Based on DISCOVER-EEG
-        )
-
-        ica.exclude = ica_df.loc[ica_df['rejected'], 'component'].tolist()
-
-        process_stats.loc[sub_id.replace('sub-', 'sub-abp'), 'n_removed_icas_total'] = int(ica_df['rejected'].sum())
-        log_message(f"{sub_id}: number removed ICAs = {ica_df['rejected'].sum()}")
-
-        label_to_col = {
-            'muscle artifact': 'ica_muscle_artifact',
-            'eye blink': 'ica_eye_blink',
-            'heart beat': 'ica_heart_beat',
-            'line noise': 'ica_line_noise',
-            'channel noise': 'ica_channel_noise',
-        }
-
-        for label, col in label_to_col.items():
-            n_label = int(((ica_df['label'] == label) & (ica_df['rejected'])).sum())
-            process_stats.loc[sub_id.replace('sub-', 'sub-abp'), col] = n_label
-
-        if len(trained_epochs_for_ica) >= 2:
-            sub_report.add_ica(ica=ica, inst=trained_epochs_for_ica, title="ICA components")
-        else:
-            log_message(f"{sub_id}: skipping ICA report because only {len(trained_epochs_for_ica)} ICA epoch remained.")
-
-        sub_report.add_html(pd.DataFrame(ica_labels).to_html(), "ICLabel - decision cues")
-        sub_report.add_html(
-            ica_df.to_html(index=False),
-            section="RestEEG",
-            title="ICLabel - decision cues"
-        )
-        ica.apply(raw)
-
-        n_bads_before_interp = len(raw.info['bads'])
-        process_stats.loc[sub_id.replace('sub-', 'sub-abp'), 'n_interp_bads'] = n_bads_before_interp
-
-        raw.interpolate_bads(reset_bads=True)
-
-        raw.save(opj(sub_out, f"{sub_id.replace('sub-', 'sub-abp')}_clean_raw.fif"), overwrite=True)
-
-        raw_psd = raw.compute_psd(
-            method='multitaper',
-            fmin=1.0,
-            fmax=100.0,
-            picks='eeg',
-            bandwidth=1.0,
-            exclude='bads',
-            n_jobs=-1
-        )
-        raw_psd_plot = raw_psd.plot(show=False)
-        sub_report.add_figure(raw_psd_plot, title="PSD after ICA", section="RestEEG")
-        
-        sub_report.save(
-            opj(sub_out, f"{sub_id.replace('sub-', 'sub-abp')}_Individual_RestEEG_report.html"),
-            overwrite=True,
-            open_browser=False
-        )
-
-        log_message(f"{sub_id}: DONE")
-        process_stats.loc[sub_id.replace('sub-', 'sub-abp'), 'status'] = 'done'
-
-    except Exception:
-        process_stats.loc[sub_id.replace('sub-', 'sub-abp'), 'status'] = 'error'
-        log_message(f"\n{sub_id}: ERROR")
-        log_message(traceback.format_exc())
-        print(f"ERROR in {sub_id} -- check preprocessing_log.txt")
-        
-    finally:
-        process_stats.to_csv(opj(derivpath, "process_stats_abp.csv"))
-        log_message(f"{sub_id}: process_stats saved")
-        
-print(f"\nSubject level preprocessing is DONE and results saved to: {derivpath}")
-            
-# %%
-##### Plot preprocessing outputs for group comparison #####
-comparison_dict= basepath / "derivatives" / "group_comparison" / "preprocessing"
-if not os.path.exists(comparison_dict):
-    os.makedirs(comparison_dict)
-    
-group_report = Report(verbose=False, title= "group_level_preprocessing")
-
-process_stats_abp = pd.read_csv(basepath / "derivatives" / "preprocess_abp" / "process_stats_abp.csv")
-process_stats_abphc = pd.read_csv(basepath / "derivatives" / "preprocess_abphc" / "process_stats_abphc.csv")
-process_stats_cap = pd.read_csv(basepath / "derivatives" / "preprocess_cap" / "process_stats_cap.csv")
-process_stats_caphc = pd.read_csv(basepath / "derivatives" / "preprocess_caphc" / "process_stats_caphc.csv")
-process_stats_cbp = pd.read_csv(basepath / "derivatives" / "preprocess_cbp" / "process_stats_cbp.csv")
-process_stats_cbphc = pd.read_csv(basepath / "derivatives" / "preprocess_cbphc" / "process_stats_cbphc.csv")
-
-
-process_stats_abp['group'] = "ABP"
-process_stats_abphc['group'] = "ABP-HC"
-process_stats_cap['group'] = "Cap"
-process_stats_caphc['group'] = "Cap-HC"
-process_stats_cbp['group'] = "CBP"
-process_stats_cbphc['group'] = "CBP-HC"
-
-
-concat_data = pd.concat([
-    process_stats_abp,
-    process_stats_abphc,
-    process_stats_cap,
-    process_stats_caphc,
-    process_stats_cbp,
-    process_stats_cbphc,
-], ignore_index=True)
-
-concat_data['Bad channels'] = concat_data['n_bad_chans']
-concat_data['Rejected icas'] = concat_data['n_removed_icas_total']
-
-plot_data = pd.melt(
-    concat_data,
-    id_vars=['subject', 'group'],
-    value_vars=[
-        'Bad channels', 
-        'Rejected icas', 
-        ],
-    var_name='metric',
-    value_name='value'
-)
-
-metrics = [
-    'Bad channels', 
-    'Rejected icas', 
-    ]
-
-palette = {
-    "ABP":    '#c95a5a',
-    "ABP-HC":  '#e89a9a',
-    "Cap":   '#7b61c9',
-    "Cap-HC": '#c6b7eb',
-    "CBP":    '#4f8fc7',
-    "CBP-HC":  '#a9cbe8',
+basepath = Path.cwd()
+# Group metrics
+GROUPS = {
+    "cap": {
+        "display_name": "Cap",
+        "data_folder": "raw_data_cap",
+        "task": "chemicalpassive",
+        "session": None,
+        "notch_hz": 60,
+        "crop_mode": "annotation",
+        "crop_trigger": "t01/start",
+    },
+    "capmc": {
+        "display_name": "Cap-MC",
+        "data_folder": "raw_data_capmc",
+        "task": "restingopen",
+        "session": None,
+        "notch_hz": 60,
+        "crop_mode": "fixed",
+    },
+    "ncbp": {
+        "display_name": "nCBP",
+        "data_folder": "raw_data_ncbp",
+        "task": "rest",
+        "session": "pre",
+        "notch_hz": 60,
+        "crop_mode": "fixed",
+    },
+    "ncbpmc": {
+        "display_name": "nCBP-MC",
+        "data_folder": "raw_data_ncbpmc",
+        "task": "restingclose",
+        "session": None,
+        "notch_hz": 60,
+        "crop_mode": "fixed",
+    },
+    "cbp": {
+        "display_name": "CBP",
+        "data_folder": "raw_data_cbp",
+        "task": "closed",
+        "session": None,
+        "notch_hz": 50,
+        "crop_mode": "fixed",
+        "additional_drop_channels": ["rating", "stim", "thermode"],
+    },
+    "cbpmc": {
+        "display_name": "CBP-MC",
+        "data_folder": "raw_data_cbpmc",
+        "task": "closed",
+        "session": None,
+        "notch_hz": 50,
+        "crop_mode": "fixed" 
+    },
 }
 
-for metric in metrics:
-    metric_data = plot_data[plot_data['metric'] == metric]
+COMMON_DROP_CHANNELS = [
+    "HEOG", "VEOG", "HEOGL", "HEOGR", "VEOGL", "VEOGR",
+    "GSR", "ECG", "LE", "RE", "Ne", "Ma",
+    "DIN1", "RSTR", "STRT", "t001", "t002", "t003",
+    "t004", "t005", "END+",
+]
 
-    fig, ax = plt.subplots(figsize=(5, 3))
-    sns.boxplot(
-        data=metric_data,
-        x='group',
-        y='value',
-        hue='group',
-        palette=palette,
-        legend=False,
-        showfliers=False,
-        notch=True,
-        ax=ax
+PROCESS_COLUMNS = [
+    "n_bad_chans",
+    "n_removed_icas_total",
+    "ica_muscle_artifact",
+    "ica_eye_blink",
+    "n_amplitude_bad_segments",
+    "n_amplitude_bad_channels",
+    "n_epochs_kept",
+    "n_epochs_dropped",
+    "n_epochs_total",
+]
 
+mne.set_log_level("ERROR")
+
+def crop_recording(raw, group_info):
+    """Crop to 300 seconds when possible; otherwise keep all available data."""
+    if group_info["crop_mode"] == "fixed":
+        start_sec = 0.0
+
+    else:
+        descriptions = np.asarray(
+            raw.annotations.description,
+            dtype=str,
+        )
+
+        trigger_idx = np.where(
+            descriptions == group_info["crop_trigger"]
+        )[0][0]
+
+        start_sec = float(
+            raw.annotations.onset[trigger_idx]
+        )
+
+    available_duration = (
+        raw.times[-1] - start_sec
     )
-    sns.stripplot(
-        data=metric_data,
-        x='group',
-        y='value',
-        color="grey",
-        marker="o",
-        alpha=0.3,
-        dodge=True,
-        size=4,
-        legend=False,
-        ax=ax
+
+    if available_duration > 300:
+        end_sec = start_sec + 300
+    else:
+        end_sec = raw.times[-1]
+
+    return raw.copy().crop(
+        tmin=start_sec,
+        tmax=end_sec,
+    )
+
+def all_subjects_have_iz(sub_ids, group_info, datapath):
+    """Return True only when Iz exists in every subject of the group."""
+    for sub_id in sub_ids:
+        bids_path = BIDSPath(
+            subject=sub_id.replace("sub-", ""),
+            task=group_info["task"],
+            session=group_info["session"],
+            datatype="eeg",
+            root=datapath,
+        )
+        raw = read_raw_bids(bids_path=bids_path, verbose="ERROR")
+        if "Iz" not in raw.ch_names:
+            return False
+    return True
+
+def preprocess_subject(sub_id, group_key, group_info, datapath, derivpath, keep_iz):
+    """Preprocess one subject and return one row of processing statistics."""
+    sub_out = derivpath / sub_id
+    sub_out.mkdir(parents=True, exist_ok=True)
+
+    bids_path = BIDSPath(
+        subject=sub_id.replace("sub-", ""),
+        task=group_info["task"],
+        session=group_info["session"],
+        datatype="eeg",
+        root=datapath,
+    )
+
+    raw = read_raw_bids(bids_path=bids_path, verbose="ERROR")
+    raw = crop_recording(raw, group_info)
+
+    drop_channels = COMMON_DROP_CHANNELS + group_info.get(
+        "additional_drop_channels", []
+    )
+
+    if not keep_iz:
+        drop_channels.append("Iz")
+
+    drop_channels = [ch for ch in drop_channels if ch in raw.ch_names]
+    raw.drop_channels(drop_channels, on_missing="ignore")
+    raw.pick("eeg")
+
+    montage = mne.channels.make_standard_montage("standard_1020")
+    raw.set_montage(montage, on_missing="warn")
+
+    raw.load_data()
+    raw.notch_filter(freqs=group_info["notch_hz"], verbose="ERROR")
+    raw.filter(l_freq=1, h_freq=100, verbose="ERROR")
+    raw.resample(250, verbose="ERROR")
+
+    # PyPREP bad-channel detection
+    noisy_detector = NoisyChannels(raw)
+    noisy_detector.find_all_bads(
+        ransac=True
+    )
+
+    raw.info["bads"] = sorted(
+        set(
+            raw.info["bads"]
+            + noisy_detector.get_bads()
+        )
+    )
+
+    # Restore the original FCz reference channel
+    if "FCz" not in raw.ch_names:
+        raw = mne.add_reference_channels(
+            raw,
+            ref_channels=["FCz"],
+            copy=False,
+        )
+
+    # Assign the standard FCz position
+    raw.set_montage(
+        montage,
+        on_missing="warn",
+    )
+
+    # Re-reference including reconstructed FCz
+    raw.set_eeg_reference(
+        ref_channels="average",
+        projection=False,
+        verbose="ERROR",
+    )
+
+    stats = {
+        column: np.nan
+        for column in PROCESS_COLUMNS
+    }
+
+    stats["n_bad_chans"] = len(
+        raw.info["bads"]
+    )
+
+    ica_events = mne.make_fixed_length_events(raw, id=1, duration=5)
+    ica_epochs = mne.Epochs(
+        raw,
+        ica_events,
+        tmin=0,
+        tmax=5 - 1 / raw.info["sfreq"],
+        baseline=None,
+        reject=dict(eeg=300e-6),
+        flat=dict(eeg=1e-6),
+        preload=True,
+        verbose=False,
+    )
+
+    ica = ICA(
+        method="infomax",
+        fit_params=dict(extended=True),
+        random_state=42,
     )
     
-    ax.set_title(f'{metric} (n)', fontsize= 18)
-    ax.set_xlabel('Group', fontsize= 16)
-    ax.set_ylabel(metric,fontsize= 16)
-    ax.tick_params(axis='x', rotation= 45)
-    ax.tick_params(axis='both', labelsize= 14)
-    ax.yaxis.set_major_locator(MaxNLocator(integer=True))
-    
-    group_report.add_figure(fig, title=f'Comparison of {metric}', section='Comparison')
-
-    fig.savefig(
-        opj(comparison_dict, f'Comparison_of_{metric}.svg'),
-        bbox_inches='tight',
-        transparent=True
+    ica_picks = mne.pick_types(
+        ica_epochs.info,
+        eeg=True,
+        exclude="bads",
     )
 
-    plt.close(fig)
+    ica.fit(
+        ica_epochs,
+        picks=ica_picks,
+        verbose="ERROR",
+    )
 
-group_report.save(opj(comparison_dict, 'group_level_preprocessing.html'), overwrite=True)
+    ica_labels = label_components(
+        ica_epochs,
+        ica,
+        method="iclabel",
+    )
+
+    ica_df = pd.DataFrame({
+        "component": np.arange(len(ica_labels["labels"])),
+        "label": ica_labels["labels"],
+        "probability": ica_labels["y_pred_proba"],
+    })
+
+    artifact_classes = {
+        "muscle artifact",
+        "eye blink",
+    }
+
+    ica_df["rejected"] = (
+        ica_df["label"].isin(artifact_classes)
+        & (ica_df["probability"] > 0.80)
+    )
+
+    ica.exclude = ica_df.loc[
+        ica_df["rejected"],
+        "component",
+    ].tolist()
+
+    stats["n_removed_icas_total"] = int(ica_df["rejected"].sum())
+
+    label_to_column = {
+        "muscle artifact": "ica_muscle_artifact",
+        "eye blink": "ica_eye_blink",
+    }
+
+    for label, column in label_to_column.items():
+        stats[column] = int(
+            ((ica_df["label"] == label) & ica_df["rejected"]).sum()
+        )
+    ica.apply(raw, verbose="ERROR")
+
+    stats["n_interp_bads"] = len(raw.info["bads"])
+    raw.interpolate_bads(reset_bads=True, verbose="ERROR")
+
+    bad_annotations, bad_channels = annotate_amplitude(
+        raw,
+        peak=dict(eeg=100e-6),
+        flat=None,
+        bad_percent=5,
+        min_duration=0.005,
+        picks="eeg",
+        verbose="ERROR",
+    )
+
+    raw.set_annotations(raw.annotations + bad_annotations)
+
+    stats["n_amplitude_bad_segments"] = len(bad_annotations)
+    stats["n_amplitude_bad_channels"] = len(bad_channels)
+
+    raw.save(
+        sub_out / f"{sub_id}_clean_raw.fif",
+        overwrite=True,
+    )
+    
+    raw_psd = raw.compute_psd(
+        method="welch",
+        fmin=1,
+        fmax=100,
+        picks="eeg",
+        exclude="bads",
+        n_jobs=1,
+        verbose="ERROR",
+    )
+    psd_fig = raw_psd.plot(show=False)
+    
+    psd_fig.savefig(
+        sub_out / f"{sub_id}_psd.png",
+        dpi=600,
+    )
+
+    plt.close(psd_fig)
+
+    events = mne.make_fixed_length_events(
+        raw,
+        id=1,
+        duration=5,
+        overlap=2.5,
+    )
+
+    epochs = mne.Epochs(
+        raw,
+        events,
+        tmin=0,
+        tmax=5 - 1 / raw.info["sfreq"],
+        baseline=None,
+        reject=dict(eeg=100e-6),
+        flat=dict(eeg=1e-6),
+        reject_by_annotation=True,
+        preload=True,
+        verbose=False,
+    )
+
+    stats["n_epochs_kept"] = len(epochs)
+    stats["n_epochs_total"] = len(epochs.drop_log)
+    stats["n_epochs_dropped"] = (
+    stats["n_epochs_total"] - stats["n_epochs_kept"]
+    )
+
+    drop_fig = mne.viz.plot_drop_log(epochs.drop_log, show=False)
+    
+    drop_fig.savefig(
+        sub_out / f"{sub_id}_drop_log.png",
+        dpi=600,
+    )
+
+    plt.close(drop_fig)
+
+    epochs.save(
+        sub_out / f"{sub_id}_5s-epo.fif",
+        overwrite=True,
+    )
+
+    return stats
+
+def process_one_subject(
+    sub_id,
+    group_key,
+    group_info,
+    datapath,
+    derivpath,
+    keep_iz,
+):
+    """Run one subject and return its statistics or an error."""
+
+    try:
+        print(
+            f"Processing "
+            f"{group_info['display_name']} - {sub_id}"
+        )
+
+        stats = preprocess_subject(
+            sub_id,
+            group_key,
+            group_info,
+            datapath,
+            derivpath,
+            keep_iz,
+        )
+
+        return sub_id, stats, None
+
+    except Exception as error:
+        return (
+            sub_id,
+            None,
+            traceback.format_exc(),
+        )
+
+def preprocess_group(group_key, group_info):
+    """Run preprocessing for every subject in one group."""
+    datapath = basepath / group_info["data_folder"]
+    derivpath = basepath / "derivatives" / f"preprocess_{group_key}"
+    derivpath.mkdir(parents=True, exist_ok=True)
+
+    sub_ids = sorted(
+        path.name
+        for path in datapath.iterdir()
+        if path.is_dir() and path.name.startswith("sub-")
+    )
+
+    keep_iz = all_subjects_have_iz(
+        sub_ids,
+        group_info,
+        datapath,
+    )
+
+    process_stats = pd.DataFrame(
+        index=sub_ids,
+        columns=PROCESS_COLUMNS,
+    )
+    process_stats.index.name = "subject"
+
+    log_file = derivpath / "preprocessing_log.txt"
+    
+    print("==="* 10)
+    print(f"\nStarting group: {group_info['display_name']}")
+    print(f"Number of subjects: {len(sub_ids)}")
+    print("==="* 10)
+
+    results = Parallel(
+        n_jobs=4,
+        backend="loky",
+    )(
+        delayed(process_one_subject)(
+            sub_id,
+            group_key,
+            group_info,
+            datapath,
+            derivpath,
+            keep_iz,
+        )
+        for sub_id in sub_ids
+    )
+    for sub_id, stats, error_text in results:
+
+        if error_text is None:
+            process_stats.loc[sub_id] = stats
+
+        else:
+            print(
+                f"ERROR in "
+                f"{group_info['display_name']} - {sub_id}"
+            )
+
+            with log_file.open(
+                "a",
+                encoding="utf-8",
+            ) as file:
+                file.write(
+                    f"\n=== {sub_id} ===\n"
+                )
+                file.write(error_text)
+
+    process_stats.to_csv(
+        derivpath
+        / f"process_stats_{group_key}.csv"
+    )
+
+    print(f"Finished group: {group_info['display_name']}")
+
+    return process_stats
+
+def run_all_groups():
+    """Run the same preprocessing workflow for all six groups."""
+    all_stats = {}
+
+    for group_key, group_info in GROUPS.items():
+        all_stats[group_key] = preprocess_group(
+            group_key,
+            group_info,
+        )
+
+    return all_stats
+
+# -------------- Subject-level prepocessing  -------------------
+if __name__ == "__main__":
+    all_stats = run_all_groups()
+
+# %%
+# -------------- Group comparision -------------------
+GROUP_NAMES = {
+    "cap": "Cap",
+    "capmc": "Cap-MC",
+    "abp": "ABP",
+    "abpmc": "ABP-MC",
+    "cbp": "CBP",
+    "cbpmc": "CBP-MC",
+}
+
+PALETTE_FOR_MICROSTATE = {
+    "Cap": "#7b61c9",
+    "Cap-MC": "#c6b7eb",
+    "ABP": "#c95a5a",
+    "ABP-MC": "#e89a9a",
+    "CBP": "#4f8fc7",
+    "CBP-MC": "#a9cbe8",
+}
+
+PALETTE_FOR_REORGANIZATION = {
+        "ABP": "#D55E00",
+        "ABP-MC": "#0072B2",
+        "CBP": "#E69F00",
+        "CBP-MC": "#009E73",
+    }
+
+def load_process_stats(group_key):
+    """Load one group's subject-level preprocessing statistics."""
+    file_path = (
+        basepath
+        / "derivatives"
+        / f"preprocess_{group_key}"
+        / f"process_stats_{group_key}.csv"
+    )
+
+    data = pd.read_csv(file_path)
+    data["group_key"] = group_key
+    data["group"] = GROUP_NAMES[group_key]
+
+    # Unique ID for combined tables only.
+    data["participant_uid"] = (
+        group_key + "_" + data["subject"].astype(str)
+    )
+
+    return data
+
+def combine_groups(group_keys):
+    """Combine preprocessing statistics from selected groups."""
+    tables = [
+        load_process_stats(group_key)
+        for group_key in group_keys
+    ]
+
+    return pd.concat(
+        tables,
+        ignore_index=True,
+    )
+
+def make_boxplots(
+    data,
+    metrics,
+    palette,
+    output_dir,
+):
+    """Create one boxplot for each preprocessing metric."""
+    output_dir.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
+
+    for column, label in metrics.items():
+        fig, ax = plt.subplots(
+            figsize=(5, 3)
+        )
+
+        sns.boxplot(
+            data=data,
+            x="group",
+            y=column,
+            hue="group",
+            palette=palette,
+            legend=False,
+            showfliers=False,
+            notch=True,
+            ax=ax,
+        )
+
+        sns.stripplot(
+            data=data,
+            x="group",
+            y=column,
+            color="black",
+            alpha=0.4,
+            size=4,
+            ax=ax,
+        )
+
+        ax.set_title(
+            f"{label} (n)",
+            fontsize=18,
+        )
+        ax.set_xlabel(
+            "Group",
+            fontsize=16,
+        )
+        ax.set_ylabel(
+            label,
+            fontsize=16,
+        )
+        ax.tick_params(
+            axis="x",
+            rotation=45,
+            labelsize=14,
+        )
+        ax.tick_params(
+            axis="y",
+            labelsize=14,
+        )
+        ax.yaxis.set_major_locator(
+            MaxNLocator(integer=True)
+        )
+
+        fig.savefig(
+            output_dir
+            / f"Comparison_of_{label}.svg",
+            dpi=600,
+            bbox_inches="tight",
+            transparent=True,
+        )
+
+        plt.close(fig)
+
+def run_microstate_group_qc():
+    """
+    Microstate preprocessing QC:
+    - six groups
+    - exclude subjects with more than 10 bad channels
+    - descriptive plots only
+    - no group-comparison statistics
+    """
+    group_keys = [
+        "cap",
+        "capmc",
+        "abp",
+        "abpmc",
+        "cbp",
+        "cbpmc",
+    ]
+
+    data = combine_groups(
+        group_keys
+    )
+
+    data = data.loc[
+        data["n_bad_chans"] <= 10
+    ].copy()
+
+    output_dir = (
+        basepath
+        / "derivatives"
+        / "GROUP_COMPARISON"
+        / "preprocessing_microstate"
+    )
+
+    output_dir.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
+
+    data.to_csv(
+        output_dir
+        / "preprocessing_microstate_included.csv",
+        index=False,
+    )
+
+    metrics = {
+        "n_bad_chans": "Bad channels",
+        "n_removed_icas_total": "Rejected ICAs",
+    }
+
+    make_boxplots(
+        data=data,
+        metrics=metrics,
+        palette=PALETTE_FOR_MICROSTATE,
+        output_dir=output_dir,
+    )
+    
+def rank_biserial_from_u(
+    u_stat,
+    n_group1,
+    n_group2,
+):
+    """Rank-biserial correlation for Mann-Whitney U."""
+    return (
+        (2 * u_stat)
+        / (n_group1 * n_group2)
+        - 1
+    )
+
+def run_reorganization_comparisons(
+    data,
+    output_dir,
+):
+    """Run independent comparisons for ABP and CBP pairs."""
+    comparison_pairs = [
+        ("ABP", "ABP-MC"),
+        ("CBP", "CBP-MC"),
+    ]
+
+    metrics = {
+        "n_bad_chans": "Bad channels",
+        "n_removed_icas_total": "Rejected ICAs",
+        "n_epochs_dropped": "Removed epochs",
+        "n_epochs_kept": "Included epochs",
+    }
+
+    results = []
+
+    for group1, group2 in comparison_pairs:
+        group1_data = data.loc[
+            data["group"] == group1
+        ]
+        group2_data = data.loc[
+            data["group"] == group2
+        ]
+
+        for column, label in metrics.items():
+            x = pd.to_numeric(
+                group1_data[column],
+                errors="coerce",
+            ).dropna()
+
+            y = pd.to_numeric(
+                group2_data[column],
+                errors="coerce",
+            ).dropna()
+
+            u_stat, p_value = mannwhitneyu(
+                x,
+                y,
+                alternative="two-sided",
+                method="auto",
+            )
+
+            results.append({
+                "comparison": (
+                    f"{group1} vs {group2}"
+                ),
+                "variable": column,
+                "label": label,
+                "n_group1": len(x),
+                "n_group2": len(y),
+                "median_group1": np.median(x),
+                "median_group2": np.median(y),
+                "mean_group1": np.mean(x),
+                "mean_group2": np.mean(y),
+                "sd_group1": np.std(
+                    x,
+                    ddof=1,
+                ),
+                "sd_group2": np.std(
+                    y,
+                    ddof=1,
+                ),
+                "u_statistic": u_stat,
+                "p_uncorrected": p_value,
+                "rank_biserial": (
+                    rank_biserial_from_u(
+                        u_stat,
+                        len(x),
+                        len(y),
+                    )
+                ),
+            })
+
+    results = pd.DataFrame(
+        results
+    )
+
+    results["p_corrected"] = pg.multicomp(
+        results["p_uncorrected"],
+        method="holm",
+    )[1]
+
+    results.to_csv(
+        output_dir
+        / "qc_reorganization_mannwhitney.csv",
+        index=False,
+    )
+    
+def run_reorganization_group_qc():
+    """
+    Reorganization preprocessing QC:
+    - four groups
+    - exclude subjects with more than 10 bad channels
+    - exclude subjects with fewer than 80 retained epochs
+    - create descriptive plots
+    - run independent ABP and CBP comparisons
+    """
+    group_keys = [
+        "abp",
+        "abpmc",
+        "cbp",
+        "cbpmc",
+    ]
+
+    data = combine_groups(
+        group_keys
+    )
+
+    data = data.loc[
+        (data["n_bad_chans"] <= 10)
+        & (data["n_epochs_kept"] >= 80)
+    ].copy()
+
+    output_dir = (
+        basepath
+        / "derivatives"
+        / "GROUP_COMPARISON"
+        / "preprocessing_reorganization"
+    )
+
+    output_dir.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
+
+    data.to_csv(
+        output_dir
+        / "preprocessing_reorganization_included.csv",
+        index=False,
+    )
+
+    metrics = {
+        "n_bad_chans": "Bad channels",
+        "n_removed_icas_total": "Rejected ICAs",
+        "n_epochs_dropped": "Removed epochs",
+        "n_epochs_kept": "Included epochs",
+    }
+
+    make_boxplots(
+        data=data,
+        metrics=metrics,
+        palette=PALETTE_FOR_REORGANIZATION,
+        output_dir=output_dir,
+    )
+
+    run_reorganization_comparisons(
+        data=data,
+        output_dir=output_dir,
+    )
+
+run_microstate_group_qc()
+run_reorganization_group_qc()
