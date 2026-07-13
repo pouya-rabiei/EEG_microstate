@@ -1214,21 +1214,21 @@ run_group_level_microstates(
 # %%
 # -------------- Microstate transition analysis for both groups -------------------
 basepath = Path.cwd()
-comparison_dir = basepath / "derivatives" / "MICROSTATE_COMPARISON" 
+comparison_dir = basepath / "derivatives" / "MICROSTATE_COMPARISON_5Kkkkkkkk" 
 comparison_dir.mkdir(parents=True, exist_ok=True)
 
 matplotlib.use("Agg")
 # Paths to group-level microstate models (templates) for both groups
-derivpath_ncbp = basepath / "derivatives" / "microstate_ncbp"
-derivpath_ncbpmc = basepath / "derivatives" / "microstate_ncbpmc"
+derivpath_ncbp = basepath / "derivatives" / "microstate_ncbp_5persent_rel"
+derivpath_ncbpmc = basepath / "derivatives" / "microstate_ncbpmc_5persent_rel"
 
-derivpath_cap = basepath / "derivatives" / "microstate_cap"
-derivpath_capmc = basepath / "derivatives" / "microstate_capmc"
+derivpath_cap = basepath / "derivatives" / "microstate_cap_5persent_rel"
+derivpath_capmc = basepath / "derivatives" / "microstate_capmc_5persent_rel"
 
-derivpath_cap_pooled = basepath / "derivatives" / "microstate_cap_capmc_pooled"
+derivpath_cap_pooled = basepath / "derivatives" / "microstate_cap_capmc_pooled_5persent_rel"
 
-derivpath_cbp = basepath / "derivatives" / "microstate_cbp"
-derivpath_cbpmc = basepath / "derivatives" / "microstate_cbpmcl"
+derivpath_cbp = basepath / "derivatives" / "microstate_cbp_5persent_rel"
+derivpath_cbpmc = basepath / "derivatives" / "microstate_cbpmc_5persent_rel"
 
 # Paths to preprocessed data for all groups
 datapath_ncbp = basepath / "derivatives" / "preprocess_ncbp"
@@ -1263,14 +1263,14 @@ model_cbpmc = joblib.load(opj(derivpath_cbpmc, "group_model_k5.joblib"))
 
 """
 
-order_cap =            [ 4,  0,  2,  1,  3 ]
-order_capmc =          [ 4,  0,  2,  1,  3 ]
+order_cap =            [ 1,  2,  4,  3,  0 ]
+order_capmc =          [ 1,  2,  4,  3,  0 ]
 
-order_ncbp =           [ 2,  4,  3,  0,  1 ]
-order_ncbpmc =         [ 3,  2,  0,  4,  1 ]
+order_ncbp =           [ 0,  4,  1,  3,  2 ]
+order_ncbpmc =         [ 0,  1,  2,  3,  4 ]
 
-order_cbp =            [ 2,  3,  4,  1,  0 ]
-order_cbpmc =          [ 4,  2,  3,  1,  0 ]
+order_cbp =            [ 0,  1,  4,  2,  3 ]
+order_cbpmc =          [ 3,  4,  2,  1,  0 ]
 
 cluster_names_target = ["A","B","C","D","E",] 
 microstates = cluster_names_target[:]
@@ -1379,7 +1379,6 @@ models = {
     "CBP": model_cbp,
     "CBP-MC": model_cbpmc,
 }
-
 
 state_names = ["A", "B", "C", "D", "E"]
 
@@ -3184,7 +3183,7 @@ for from_state in cluster_names_target:
                     {
                         ncbp_interaction_name: 1
                     },
-                    "ncbp_minus_Cap_difference"
+                    "nCBP_minus_Cap_difference"
                 )
             )
 
@@ -3203,7 +3202,7 @@ for from_state in cluster_names_target:
                         ncbp_interaction_name: 1,
                         cbp_interaction_name: -1,
                     },
-                    "ncbp_minus_CBP_difference"
+                    "nCBP_minus_CBP_difference"
                 )
             )
 
@@ -3215,9 +3214,9 @@ for from_state in cluster_names_target:
             )
 
             for failed_contrast in [
-                "ncbp_minus_Cap_difference",
+                "nCBP_minus_Cap_difference",
                 "CBP_minus_Cap_difference",
-                "ncbp_minus_CBP_difference",
+                "nCBP_minus_CBP_difference",
             ]:
                 transition_difference_results.append({
                     "From": from_state,
@@ -3247,42 +3246,33 @@ transition_difference_df = pd.DataFrame(
     transition_difference_results
 )
 
-# correction across all 60 transition contrasts
 transition_difference_df["p_corrected"] = np.nan
 transition_difference_df["sig_corrected"] = 0
 
-valid = np.isfinite(
-    transition_difference_df[
-        "p_value"
-    ].to_numpy(dtype=float)
-)
+for contrast, idx in transition_difference_df.groupby("Contrast").groups.items():
 
-if valid.sum() > 0:
+    pvals = transition_difference_df.loc[idx, "p_value"].to_numpy(dtype=float)
+    valid = np.isfinite(pvals)
+
+    if valid.sum() == 0:
+        continue
 
     reject, p_corrected, _, _ = multipletests(
-        transition_difference_df.loc[
-            valid,
-            "p_value"
-        ],
+        pvals[valid],
         alpha=0.05,
         method="fdr_bh"
     )
 
+    valid_indices = transition_difference_df.loc[idx].index[valid]
+
     transition_difference_df.loc[
-        valid,
-        "p_corrected"
+        valid_indices, "p_corrected"
     ] = p_corrected
 
     transition_difference_df.loc[
-        valid,
-        "sig_corrected"
+        valid_indices, "sig_corrected"
     ] = reject.astype(int)
-
-else:
-    print(
-        "[WARN] No valid p_values available "
-        "for correction."
-    )
+    
 
 transition_difference_df["Significant"] = np.where(
     transition_difference_df[
@@ -3293,9 +3283,9 @@ transition_difference_df["Significant"] = np.where(
 )
 
 contrast_order = [
-    "ncbp_minus_Cap_difference",
+    "nCBP_minus_Cap_difference",
     "CBP_minus_Cap_difference",
-    "ncbp_minus_CBP_difference",
+    "nCBP_minus_CBP_difference",
 ]
 
 transition_difference_df["From"] = pd.Categorical(
@@ -3392,14 +3382,14 @@ if missing_columns:
     )
 
 contrast_labels = {
-    "ncbp_minus_Cap_difference":
-        "ncbp difference − Cap difference",
+    "nCBP_minus_Cap_difference":
+        "nCBP difference − Cap difference",
 
     "CBP_minus_Cap_difference":
         "CBP difference − Cap difference",
 
-    "ncbp_minus_CBP_difference":
-        "ncbp difference − CBP difference",
+    "nCBP_minus_CBP_difference":
+        "nCBP difference − CBP difference",
 }
 
 gee_transition_heat_df["Contrast_label"] = (
@@ -3412,9 +3402,9 @@ gee_transition_heat_df["Contrast_label"] = (
 )
 
 contrast_order = [
-    "ncbp difference − Cap difference",
+    "nCBP difference − Cap difference",
     "CBP difference − Cap difference",
-    "ncbp difference − CBP difference",
+    "nCBP difference − CBP difference",
 ]
 
 microstate_order = ["A", "B", "C", "D", "E"]
@@ -3621,7 +3611,7 @@ for i, contrast_label in enumerate(
                     "—",
                     ha="center",
                     va="center",
-                    fontsize=16,
+                    fontsize=18,
                     color="#777777",
                     zorder=4
                 )
@@ -3660,7 +3650,7 @@ for i, contrast_label in enumerate(
             ax.text(
                 col + 0.5,
                 row + 0.53,
-                f"{z_value:+.3f}",
+                f"{z_value:+.2f}",
                 ha="center",
                 va="center",
                 fontsize=18,
@@ -3753,7 +3743,7 @@ cbar.ax.tick_params(
 
 fig.suptitle(
     (
-        "Across-pain-model differences in "
+        "Across-pain-type differences in "
         "transition probability"
     ),
     fontsize=22,
@@ -4678,24 +4668,38 @@ for metric in metrics:
 
 
 difference_df = pd.DataFrame(difference_results)
-
-# correction
 difference_df["p_corrected"] = np.nan
 difference_df["sig_corrected"] = 0
 
-valid = np.isfinite(difference_df["p_value"].to_numpy())
+for contrast, idx in difference_df.groupby("Contrast").groups.items():
 
-if valid.sum() > 0:
+    if contrast == "FAILED":
+        continue
+
+    pvals = difference_df.loc[idx, "p_value"].to_numpy(dtype=float)
+    valid = np.isfinite(pvals)
+
+    if valid.sum() == 0:
+        print(f"[WARN] No valid p-values for contrast: {contrast}")
+        continue
+
     reject, p_corrected, _, _ = multipletests(
-        difference_df.loc[valid, "p_value"],
+        pvals[valid],
         alpha=0.05,
         method="fdr_bh"
     )
 
-    difference_df.loc[valid, "p_corrected"] = p_corrected
-    difference_df.loc[valid, "sig_corrected"] = reject.astype(int)
-else:
-    print("[WARN] No valid p_values available for correction.")
+    valid_indices = difference_df.loc[idx].index[valid]
+
+    difference_df.loc[
+        valid_indices,
+        "p_corrected"
+    ] = p_corrected
+
+    difference_df.loc[
+        valid_indices,
+        "sig_corrected"
+    ] = reject.astype(int)
 
 difference_df["Significant"] = np.where(
     difference_df["sig_corrected"] == 1,
@@ -5060,7 +5064,7 @@ cbar.ax.tick_params(
 
 fig.suptitle(
     (
-        "Across-pain-model differences in "
+        "Across-pain-type differences in "
         "temporal microstate metrics"
     ),
     fontsize=22,
