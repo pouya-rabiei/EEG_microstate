@@ -1214,21 +1214,21 @@ run_group_level_microstates(
 # %%
 # -------------- Microstate transition analysis for both groups -------------------
 basepath = Path.cwd()
-comparison_dir = basepath / "derivatives" / "MICROSTATE_COMPARISON_5Kkkkkkkk" 
+comparison_dir = basepath / "derivatives" / "MICROSTATE_COMPARISON_5K" 
 comparison_dir.mkdir(parents=True, exist_ok=True)
 
 matplotlib.use("Agg")
 # Paths to group-level microstate models (templates) for both groups
-derivpath_ncbp = basepath / "derivatives" / "microstate_ncbp_5persent_rel"
-derivpath_ncbpmc = basepath / "derivatives" / "microstate_ncbpmc_5persent_rel"
+derivpath_ncbp = basepath / "derivatives" / "microstate_ncbp"
+derivpath_ncbpmc = basepath / "derivatives" / "microstate_ncbpmc"
 
-derivpath_cap = basepath / "derivatives" / "microstate_cap_5persent_rel"
-derivpath_capmc = basepath / "derivatives" / "microstate_capmc_5persent_rel"
+derivpath_cap = basepath / "derivatives" / "microstate_cap"
+derivpath_capmc = basepath / "derivatives" / "microstate_capmc"
 
-derivpath_cap_pooled = basepath / "derivatives" / "microstate_cap_capmc_pooled_5persent_rel"
+derivpath_cap_pooled = basepath / "derivatives" / "microstate_cap_capmc_pooled"
 
-derivpath_cbp = basepath / "derivatives" / "microstate_cbp_5persent_rel"
-derivpath_cbpmc = basepath / "derivatives" / "microstate_cbpmc_5persent_rel"
+derivpath_cbp = basepath / "derivatives" / "microstate_cbp"
+derivpath_cbpmc = basepath / "derivatives" / "microstate_cbpmc"
 
 # Paths to preprocessed data for all groups
 datapath_ncbp = basepath / "derivatives" / "preprocess_ncbp"
@@ -1574,18 +1574,18 @@ for group_name, datapath, derivpath_group, model_group, cluster_names, template_
             index=False
         )
 
-        # fig = segmentation.plot(tmin=1, tmax=5)
-        # fig.suptitle(
-        #     f"{group_name} {sub_id} - Microstate Segmentation | {template_type}",
-        #     fontsize=16
-        # )
-        # fig.savefig(
-        #     opj(sub_out, segmentation_filename),
-        #     dpi=600,
-        #     bbox_inches="tight",
-        #     transparent=True
-        # )
-        # plt.close(fig)
+        fig = segmentation.plot(tmin=1, tmax=5)
+        fig.suptitle(
+            f"{group_name} {sub_id} - Microstate Segmentation | {template_type}",
+            fontsize=16
+        )
+        fig.savefig(
+            opj(sub_out, segmentation_filename),
+            dpi=600,
+            bbox_inches="tight",
+            transparent=True
+        )
+        plt.close(fig)
 
         # Transition matrix
         P_i = segmentation.compute_transition_matrix(
