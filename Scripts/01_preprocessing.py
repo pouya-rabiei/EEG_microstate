@@ -324,6 +324,7 @@ def preprocess_subject(sub_id, group_key, group_info, datapath, derivpath, keep_
         fmax=100,
         picks="eeg",
         exclude="bads",
+        reject_by_annotation=True,
         n_jobs=1,
         verbose="ERROR",
     )
