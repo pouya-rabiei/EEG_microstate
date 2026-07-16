@@ -2872,21 +2872,58 @@ for group in group_order:
                 })
 
 
-transition_long_df = pd.DataFrame(
+transition_long = pd.DataFrame(
     transition_long_rows
 )
 
-transition_long_df["From"] = pd.Categorical(
-    transition_long_df["From"],
+transition_long["From"] = pd.Categorical(
+    transition_long["From"],
     categories=cluster_names_target,
     ordered=True
 )
 
-transition_long_df["To"] = pd.Categorical(
-    transition_long_df["To"],
+transition_long["To"] = pd.Categorical(
+    transition_long["To"],
     categories=cluster_names_target,
     ordered=True
 )
+
+# Adding sex and age to the df
+demographics_df = pd.read_csv(comparison_dir, "demographic_data_all_groups.csv")
+covariates_df = demographics_df[
+    [
+        "Group",
+        "subject",
+        "Age",
+        "Sex",
+    ]
+].copy()
+
+# Merge age and sex into transition df
+transition_long = transition_long.merge(
+    covariates_df,
+    on=["Group", "subject"],
+    how="left",
+    validate="many_to_one"
+)
+
+# Check missing covariates
+missing_covariates = transition_long.loc[
+    transition_long[["Age", "Sex"]].isna().any(axis=1),
+    ["Group", "subject", "Age", "Sex"]
+].drop_duplicates()
+
+if not missing_covariates.empty:
+    print("Subjects with missing Age/Sex after merge:")
+    print(missing_covariates)
+
+    raise ValueError(
+        "Some subjects are missing Age or Sex after merging covariates."
+    )
+    
+# Treat sex as categorical
+transition_long["Sex"] = transition_long["Sex"].astype("category")
+
 
 # Define Pair and Condition
 pair_map = {
@@ -2911,17 +2948,17 @@ condition_map = {
     "CBP-MC": "Control",
 }
 
-transition_long_df["Pair"] = (
-    transition_long_df["Group"]
+transition_long["Pair"] = (
+    transition_long["Group"]
     .map(pair_map)
 )
 
-transition_long_df["Condition"] = (
-    transition_long_df["Group"]
+transition_long["Condition"] = (
+    transition_long["Group"]
     .map(condition_map)
 )
 
-transition_long_df = transition_long_df.dropna(
+transition_long = transition_long.dropna(
     subset=[
         "Pair",
         "Condition",
@@ -2929,21 +2966,21 @@ transition_long_df = transition_long_df.dropna(
     ]
 ).copy()
 
-transition_long_df["Pair"] = pd.Categorical(
-    transition_long_df["Pair"],
+transition_long["Pair"] = pd.Categorical(
+    transition_long["Pair"],
     categories=["Cap", "nCBP", "CBP"],
     ordered=True
 )
 
-transition_long_df["Condition"] = pd.Categorical(
-    transition_long_df["Condition"],
+transition_long["Condition"] = pd.Categorical(
+    transition_long["Condition"],
     categories=["Control", "Pain"],
     ordered=True
 )
 
 # Identify matched Cap/Cap-MC participants
-cap_rows = transition_long_df.loc[
-    transition_long_df["Pair"] == "Cap"
+cap_rows = transition_long.loc[
+    transition_long["Pair"] == "Cap"
 ].copy()
 
 cap_ids = set(
@@ -2980,13 +3017,13 @@ print(
 
 # Keep all independent observations,
 # but only matched Cap/Cap-MC participants
-transition_long_df = transition_long_df.loc[
-    (transition_long_df["Pair"] != "Cap")
+transition_long = transition_long.loc[
+    (transition_long["Pair"] != "Cap")
     |
     (
-        (transition_long_df["Pair"] == "Cap")
+        (transition_long["Pair"] == "Cap")
         &
-        transition_long_df["Subject_Num"].isin(
+        transition_long["Subject_Num"].isin(
             common_cap_ids
         )
     )
@@ -3001,19 +3038,20 @@ transition_long_df = transition_long_df.loc[
 # ncbp and CBP:
 #   unique IDs across independent groups
 # ------------------------------------------------------------
-transition_long_df["Subject_Model"] = np.where(
-    transition_long_df["Pair"] == "Cap",
+transition_long["Subject_Model"] = np.where(
+    transition_long["Pair"] == "Cap",
 
     "Cap_"
-    + transition_long_df["Subject_Num"].astype(str),
+    + transition_long["Subject_Num"].astype(str),
 
-    transition_long_df["Pair"].astype(str)
+    transition_long["Pair"].astype(str)
     + "_"
-    + transition_long_df["Group"].astype(str)
+    + transition_long["Group"].astype(str)
     + "_"
-    + transition_long_df["subject"].astype(str)
+    + transition_long["subject"].astype(str)
 )
 
+# %%
 # Fit one GEE model per directed transition
 transition_difference_results = []
 
@@ -3023,25 +3061,25 @@ for from_state in cluster_names_target:
         if from_state == to_state:
             continue
 
-        transition_name = (
-            f"{from_state}_to_{to_state}"
-        )
+        transition_name = f"{from_state}_to_{to_state}"
 
-        data_transition = transition_long_df.loc[
-            transition_long_df["Transition"]
-            == transition_name,
+        data_transition = transition_long.loc[
+            transition_long["Transition"] == transition_name,
             [
                 "Subject_Model",
                 "Pair",
                 "Condition",
                 "TransitionProbability",
+                "Age_c",
+                "Sex",
             ]
         ].dropna().copy()
 
         formula = (
             "TransitionProbability ~ "
             'C(Pair, Treatment(reference="Cap")) * '
-            'C(Condition, Treatment(reference="Control"))'
+            'C(Condition, Treatment(reference="Control")) + '
+            "Age_c + C(Sex)"
         )
 
         try:
@@ -3096,35 +3134,28 @@ for from_state in cluster_names_target:
             ):
                 raise ValueError(
                     "Could not identify interaction terms. "
-                    f"ncbp candidates="
-                    f"{ncbp_interaction_candidates}; "
-                    f"CBP candidates="
-                    f"{cbp_interaction_candidates}"
+                    f"nCBP candidates={ncbp_interaction_candidates}; "
+                    f"CBP candidates={cbp_interaction_candidates}; "
+                    f"all params={params}"
                 )
 
-            ncbp_interaction_name = (
-                ncbp_interaction_candidates[0]
-            )
-
-            cbp_interaction_name = (
-                cbp_interaction_candidates[0]
-            )
+            ncbp_interaction_name = ncbp_interaction_candidates[0]
+            cbp_interaction_name = cbp_interaction_candidates[0]
 
             def run_transition_contrast(
                 weights_dict,
                 contrast_label,
             ):
                 """
-                Test one linear contrast of GEE coefficients.
+                Test one linear contrast of adjusted GEE coefficients.
                 """
                 L = np.zeros(
                     len(params),
                     dtype=float
                 )
 
-                for parameter_name, weight in (
-                    weights_dict.items()
-                ):
+                for parameter_name, weight in weights_dict.items():
+
                     parameter_idx = params.index(
                         parameter_name
                     )
@@ -3149,13 +3180,8 @@ for from_state in cluster_names_target:
                     test.pvalue
                 )
 
-                ci_low = (
-                    estimate - 1.96 * se
-                )
-
-                ci_high = (
-                    estimate + 1.96 * se
-                )
+                ci_low = estimate - 1.96 * se
+                ci_high = estimate + 1.96 * se
 
                 return {
                     "From": from_state,
@@ -3169,11 +3195,11 @@ for from_state in cluster_names_target:
                     "z_value": z_value,
                     "p_value": p_value,
                     "n_rows": len(data_transition),
-                    "n_subjects": (
-                        data_transition[
-                            "Subject_Model"
-                        ].nunique()
-                    ),
+                    "n_subjects": data_transition[
+                        "Subject_Model"
+                    ].nunique(),
+                    "Adjusted_for_age": True,
+                    "Adjusted_for_sex": True,
                     "Model": formula,
                     "Converged": True,
                 }
@@ -3229,14 +3255,14 @@ for from_state in cluster_names_target:
                     "CI95_high": np.nan,
                     "z_value": np.nan,
                     "p_value": np.nan,
-                    "n_rows": len(
-                        data_transition
-                    ),
-                    "n_subjects": (
-                        data_transition[
-                            "Subject_Model"
-                        ].nunique()
-                    ),
+                    "n_rows": len(data_transition),
+                    "n_subjects": data_transition[
+                        "Subject_Model"
+                    ].nunique()
+                    if "Subject_Model" in data_transition.columns
+                    else np.nan,
+                    "Adjusted_for_age": True,
+                    "Adjusted_for_sex": True,
                     "Model": formula,
                     "Converged": False,
                     "Error": str(error),
@@ -3318,7 +3344,7 @@ transition_difference_df = (
     .reset_index(drop=True)
 )
 
-transition_long_df.to_csv(
+transition_long.to_csv(
     opj(
         comparison_dir,
         "GEE_transition_probability_long.csv"
@@ -4440,6 +4466,31 @@ temporal_long_all= pd.read_csv(
     )
 )
 
+# Merge age and sex into transition df
+temporal_long_all = temporal_long_all.merge(
+    covariates_df,
+    on=["Group", "subject"],
+    how="left",
+    validate="many_to_one"
+)
+
+# Check missing covariates
+missing_covariates = temporal_long_all.loc[
+    temporal_long_all[["Age", "Sex"]].isna().any(axis=1),
+    ["Group", "subject", "Age", "Sex"]
+].drop_duplicates()
+
+if not missing_covariates.empty:
+    print("Subjects with missing Age/Sex after merge:")
+    print(missing_covariates)
+
+    raise ValueError(
+        "Some subjects are missing Age or Sex after merging covariates."
+    )
+    
+# Treat sex as categorical
+temporal_long_all["Sex"] = temporal_long_all["Sex"].astype("category")
+
 cluster_names_target = ["A", "B", "C", "D", "E"]
 
 metrics = [
@@ -4549,15 +4600,26 @@ for metric in metrics:
 
         data_ms = df_alt.loc[
             df_alt["Microstate"] == microstate,
-            ["Subject_Model", "Pair", "Condition", metric]
+            [
+                "Subject_Model",
+                "Pair",
+                "Condition",
+                metric,
+                "Age_c",
+                "Sex",
+            ]
         ].dropna().copy()
 
-        print(f"\nRunning: {metric}, microstate {microstate}, n={len(data_ms)}")
+        print(
+            f"\nRunning adjusted GEE: {metric}, "
+            f"microstate {microstate}, n={len(data_ms)}"
+        )
 
         formula = (
             f'{qvar(metric)} ~ '
             'C(Pair, Treatment(reference="Cap")) * '
-            'C(Condition, Treatment(reference="Control"))'
+            'C(Condition, Treatment(reference="Control")) + '
+            'Age_c + C(Sex)'
         )
 
         try:
@@ -4591,18 +4653,26 @@ for metric in metrics:
                 and ":" in p
             ]
 
-            if len(ncbp_int_candidates) != 1 or len(cbp_int_candidates) != 1:
+            if (
+                len(ncbp_int_candidates) != 1
+                or
+                len(cbp_int_candidates) != 1
+            ):
                 raise ValueError(
                     f"Could not identify interaction terms. "
-                    f"ncbp candidates={ncbp_int_candidates}, "
-                    f"CBP candidates={cbp_int_candidates}"
+                    f"nCBP candidates={ncbp_int_candidates}, "
+                    f"CBP candidates={cbp_int_candidates}, "
+                    f"all params={params}"
                 )
 
             ncbp_int_name = ncbp_int_candidates[0]
             cbp_int_name = cbp_int_candidates[0]
 
             def run_contrast(weights_dict, label):
-                L = np.zeros(len(params))
+                L = np.zeros(
+                    len(params),
+                    dtype=float
+                )
 
                 for name, weight in weights_dict.items():
                     idx = params.index(name)
@@ -4610,47 +4680,72 @@ for metric in metrics:
 
                 test = res.t_test(L)
 
+                estimate = scalar(test.effect)
+                se = scalar(test.sd)
+                z_or_t_value = scalar(test.tvalue)
+                p_value = scalar(test.pvalue)
+
+                ci_low = estimate - 1.96 * se
+                ci_high = estimate + 1.96 * se
+
                 return {
                     "Metric": metric,
                     "Microstate": microstate,
                     "Contrast": label,
-                    "estimate_difference_of_differences": scalar(test.effect),
-                    "SE": scalar(test.sd),
-                    "z_or_t_value": scalar(test.tvalue),
-                    "p_value": scalar(test.pvalue),
+                    "estimate_difference_of_differences": estimate,
+                    "SE": se,
+                    "CI95_low": ci_low,
+                    "CI95_high": ci_high,
+                    "z_or_t_value": z_or_t_value,
+                    "p_value": p_value,
+                    "Adjusted_for_age": True,
+                    "Adjusted_for_sex": True,
                     "Model": formula,
                     "n_rows": len(data_ms),
-                    "n_subjects": data_ms["Subject_Model"].nunique(),
+                    "n_subjects": data_ms[
+                        "Subject_Model"
+                    ].nunique(),
+                    "Converged": True,
                 }
 
             # Since Cap is reference:
-            # ncbp_minus_Cap = ncbp interaction
+            # nCBP_minus_Cap = nCBP interaction
             # CBP_minus_Cap = CBP interaction
-            # ncbp_minus_CBP = ncbp interaction - CBP interaction
+            # nCBP_minus_CBP = nCBP interaction - CBP interaction
 
             difference_results.append(
                 run_contrast(
-                    {ncbp_int_name: 1},
+                    {
+                        ncbp_int_name: 1
+                    },
                     "nCBP_minus_Cap_difference"
                 )
             )
 
             difference_results.append(
                 run_contrast(
-                    {cbp_int_name: 1},
+                    {
+                        cbp_int_name: 1
+                    },
                     "CBP_minus_Cap_difference"
                 )
             )
 
             difference_results.append(
                 run_contrast(
-                    {ncbp_int_name: 1, cbp_int_name: -1},
+                    {
+                        ncbp_int_name: 1,
+                        cbp_int_name: -1,
+                    },
                     "nCBP_minus_CBP_difference"
                 )
             )
 
         except Exception as e:
-            print(f"[WARN] failed: {metric}, {microstate}: {e}")
+            print(
+                f"[WARN] failed: {metric}, "
+                f"{microstate}: {e}"
+            )
 
             difference_results.append({
                 "Metric": metric,
@@ -4658,14 +4753,22 @@ for metric in metrics:
                 "Contrast": "FAILED",
                 "estimate_difference_of_differences": np.nan,
                 "SE": np.nan,
+                "CI95_low": np.nan,
+                "CI95_high": np.nan,
                 "z_or_t_value": np.nan,
                 "p_value": np.nan,
+                "Adjusted_for_age": True,
+                "Adjusted_for_sex": True,
                 "Model": formula,
                 "n_rows": len(data_ms),
-                "n_subjects": data_ms["Subject_Model"].nunique(),
+                "n_subjects": data_ms[
+                    "Subject_Model"
+                ].nunique()
+                if "Subject_Model" in data_ms.columns
+                else np.nan,
+                "Converged": False,
                 "Error": str(e),
             })
-
 
 difference_df = pd.DataFrame(difference_results)
 difference_df["p_corrected"] = np.nan
