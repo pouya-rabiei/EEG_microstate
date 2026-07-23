@@ -22,8 +22,10 @@ import pingouin as pg
 from scipy.stats import mannwhitneyu
 
 # %%
+
 basepath = Path.cwd()
 # Group metrics
+
 GROUPS = {
     "cap": {
         "display_name": "Cap",
@@ -83,8 +85,10 @@ COMMON_DROP_CHANNELS = [
     "HEOG", "VEOG", "HEOGL", "ECG", "GSR", "HEOGR", "VEOGL", "VEOGR",
     "GSR", "ECG", "LE", "RE", "Ne", "Ma",
     "DIN1", "RSTR", "STRT", "t001", "t002", "t003",
-    "t004", "t005", "END+",
-
+    "t004", "t005", "END+"
+]
+    
+    
 PROCESS_COLUMNS = [
     "n_bad_chans",
     "n_removed_icas_total",
@@ -95,9 +99,6 @@ PROCESS_COLUMNS = [
     "ica_line_noise",
     "n_amplitude_bad_segments",
     "n_amplitude_bad_channels",
-    "n_epochs_kept",
-    "n_epochs_dropped",
-    "n_epochs_total",
 ]
 
 mne.set_log_level("ERROR")
@@ -348,46 +349,6 @@ def preprocess_subject(sub_id, group_key, group_info, datapath, derivpath, keep_
 
     plt.close(psd_fig)
 
-    events = mne.make_fixed_length_events(
-        raw,
-        id=1,
-        duration=5,
-        overlap=2.5,
-    )
-
-    epochs = mne.Epochs(
-        raw,
-        events,
-        tmin=0,
-        tmax=5 - 1 / raw.info["sfreq"],
-        baseline=None,
-        reject=dict(eeg=100e-6),
-        flat=dict(eeg=1e-6),
-        reject_by_annotation=True,
-        preload=True,
-        verbose=False,
-    )
-
-    stats["n_epochs_kept"] = len(epochs)
-    stats["n_epochs_total"] = len(epochs.drop_log)
-    stats["n_epochs_dropped"] = (
-    stats["n_epochs_total"] - stats["n_epochs_kept"]
-    )
-
-    drop_fig = mne.viz.plot_drop_log(epochs.drop_log, show=False)
-    
-    drop_fig.savefig(
-        sub_out / f"{sub_id}_drop_log.png",
-        dpi=600,
-    )
-
-    plt.close(drop_fig)
-
-    epochs.save(
-        sub_out / f"{sub_id}_5s-epo.fif",
-        overwrite=True,
-    )
-
     return stats
 
 def process_one_subject(
@@ -525,7 +486,7 @@ GROUP_NAMES = {
     "cbpmc": "CBP-MC",
 }
 
-PALETTE_FOR_MICROSTATE = {
+PALETTE = {
     "Cap": "#7b61c9",
     "Cap-MC": "#c6b7eb",
     
@@ -535,14 +496,6 @@ PALETTE_FOR_MICROSTATE = {
     "CBP": "#4f8fc7",
     "CBP-MC": "#a9cbe8",
 }
-
-PALETTE_FOR_REORGANIZATION = {
-        "ABP": "#D55E00",
-        "ABP-MC": "#0072B2",
-    
-        "CBP": "#E69F00",
-        "CBP-MC": "#009E73",
-    }
 
 def load_process_stats(group_key):
     """Load one group's subject-level preprocessing statistics."""
@@ -650,7 +603,7 @@ def make_boxplots(
 
         plt.close(fig)
 
-def run_microstate_group_qc():
+def run_microstate_qc():
     """
     Microstate preprocessing QC:
     - six groups
@@ -700,174 +653,8 @@ def run_microstate_group_qc():
     make_boxplots(
         data=data,
         metrics=metrics,
-        palette=PALETTE_FOR_MICROSTATE,
+        palette=PALETTE,
         output_dir=output_dir,
     )
     
-def rank_biserial_from_u(
-    u_stat,
-    n_group1,
-    n_group2,
-):
-    """Rank-biserial correlation for Mann-Whitney U."""
-    return (
-        (2 * u_stat)
-        / (n_group1 * n_group2)
-        - 1
-    )
-
-def run_reorganization_comparisons(
-    data,
-    output_dir,
-):
-    """Run independent comparisons for ABP and CBP pairs."""
-    comparison_pairs = [
-        ("ABP", "ABP-MC"),
-        ("CBP", "CBP-MC"),
-    ]
-
-    metrics = {
-        "n_bad_chans": "Bad channels",
-        "n_removed_icas_total": "Rejected ICAs",
-        "n_epochs_dropped": "Removed epochs",
-        "n_epochs_kept": "Included epochs",
-    }
-
-    results = []
-
-    for group1, group2 in comparison_pairs:
-        group1_data = data.loc[
-            data["group"] == group1
-        ]
-        group2_data = data.loc[
-            data["group"] == group2
-        ]
-
-        for column, label in metrics.items():
-            x = pd.to_numeric(
-                group1_data[column],
-                errors="coerce",
-            ).dropna()
-
-            y = pd.to_numeric(
-                group2_data[column],
-                errors="coerce",
-            ).dropna()
-
-            u_stat, p_value = mannwhitneyu(
-                x,
-                y,
-                alternative="two-sided",
-                method="auto",
-            )
-
-            results.append({
-                "comparison": (
-                    f"{group1} vs {group2}"
-                ),
-                "variable": column,
-                "label": label,
-                "n_group1": len(x),
-                "n_group2": len(y),
-                "median_group1": np.median(x),
-                "median_group2": np.median(y),
-                "mean_group1": np.mean(x),
-                "mean_group2": np.mean(y),
-                "sd_group1": np.std(
-                    x,
-                    ddof=1,
-                ),
-                "sd_group2": np.std(
-                    y,
-                    ddof=1,
-                ),
-                "u_statistic": u_stat,
-                "p_uncorrected": p_value,
-                "rank_biserial": (
-                    rank_biserial_from_u(
-                        u_stat,
-                        len(x),
-                        len(y),
-                    )
-                ),
-            })
-
-    results = pd.DataFrame(
-        results
-    )
-
-    results["p_corrected"] = pg.multicomp(
-        results["p_uncorrected"],
-        method="holm",
-    )[1]
-
-    results.to_csv(
-        output_dir
-        / "qc_reorganization_mannwhitney.csv",
-        index=False,
-    )
-    
-def run_reorganization_group_qc():
-    """
-    Reorganization preprocessing QC:
-    - four groups
-    - exclude subjects with more than 10 bad channels
-    - exclude subjects with fewer than 80 retained epochs
-    - create descriptive plots
-    - run independent ABP and CBP comparisons
-    """
-    group_keys = [
-        "abp",
-        "abpmc",
-        "cbp",
-        "cbpmc",
-    ]
-
-    data = combine_groups(
-        group_keys
-    )
-
-    data = data.loc[
-        (data["n_bad_chans"] <= 10)
-        & (data["n_epochs_kept"] >= 80)
-    ].copy()
-
-    output_dir = (
-        basepath
-        / "derivatives"
-        / "GROUP_COMPARISON"
-        / "preprocessing_reorganization"
-    )
-
-    output_dir.mkdir(
-        parents=True,
-        exist_ok=True,
-    )
-
-    data.to_csv(
-        output_dir
-        / "preprocessing_reorganization_included.csv",
-        index=False,
-    )
-
-    metrics = {
-        "n_bad_chans": "Bad channels",
-        "n_removed_icas_total": "Rejected ICAs",
-        "n_epochs_dropped": "Removed epochs",
-        "n_epochs_kept": "Included epochs",
-    }
-
-    make_boxplots(
-        data=data,
-        metrics=metrics,
-        palette=PALETTE_FOR_REORGANIZATION,
-        output_dir=output_dir,
-    )
-
-    run_reorganization_comparisons(
-        data=data,
-        output_dir=output_dir,
-    )
-
-run_microstate_group_qc()
-run_reorganization_group_qc()
+run_microstate_qc()
