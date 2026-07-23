@@ -89,6 +89,9 @@ PROCESS_COLUMNS = [
     "n_removed_icas_total",
     "ica_muscle_artifact",
     "ica_eye_blink",
+    "ica_heart_beat",
+    "ica_channel_noise",
+    "ica_line_noise",
     "n_amplitude_bad_segments",
     "n_amplitude_bad_channels",
     "n_epochs_kept",
@@ -270,11 +273,14 @@ def preprocess_subject(sub_id, group_key, group_info, datapath, derivpath, keep_
     artifact_classes = {
         "muscle artifact",
         "eye blink",
+        "heart beat",
+        "channel noise",
+        "line noise",
     }
 
     ica_df["rejected"] = (
         ica_df["label"].isin(artifact_classes)
-        & (ica_df["probability"] > 0.80)
+        & (ica_df["probability"] > 0.70)
     )
 
     ica.exclude = ica_df.loc[
@@ -287,6 +293,9 @@ def preprocess_subject(sub_id, group_key, group_info, datapath, derivpath, keep_
     label_to_column = {
         "muscle artifact": "ica_muscle_artifact",
         "eye blink": "ica_eye_blink",
+        "heart beat": "ica_heart_beat",
+        "channel noise": "ica_channel_noise",
+        "line noise": "ica_line_noise",
     }
 
     for label, column in label_to_column.items():
@@ -296,6 +305,7 @@ def preprocess_subject(sub_id, group_key, group_info, datapath, derivpath, keep_
     ica.apply(raw, verbose="ERROR")
 
     stats["n_interp_bads"] = len(raw.info["bads"])
+    
     raw.interpolate_bads(reset_bads=True, verbose="ERROR")
 
     bad_annotations, bad_channels = annotate_amplitude(
