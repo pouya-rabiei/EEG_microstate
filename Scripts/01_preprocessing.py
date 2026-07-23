@@ -33,6 +33,7 @@ GROUPS = {
         "notch_hz": 60,
         "crop_mode": "annotation",
         "crop_trigger": "t01/start",
+        "additional_drop_channels": ["rating", "stim", "thermode"],
     },
     "capmc": {
         "display_name": "Cap-MC",
@@ -41,6 +42,7 @@ GROUPS = {
         "session": None,
         "notch_hz": 60,
         "crop_mode": "fixed",
+        "additional_drop_channels": ["rating", "stim", "thermode"],
     },
     "ncbp": {
         "display_name": "nCBP",
@@ -57,6 +59,7 @@ GROUPS = {
         "session": None,
         "notch_hz": 60,
         "crop_mode": "fixed",
+        "additional_drop_channels": ["rating", "stim", "thermode"],
     },
     "cbp": {
         "display_name": "CBP",
@@ -65,7 +68,6 @@ GROUPS = {
         "session": None,
         "notch_hz": 50,
         "crop_mode": "fixed",
-        "additional_drop_channels": ["rating", "stim", "thermode"],
     },
     "cbpmc": {
         "display_name": "CBP-MC",
@@ -78,11 +80,10 @@ GROUPS = {
 }
 
 COMMON_DROP_CHANNELS = [
-    "HEOG", "VEOG", "HEOGL", "HEOGR", "VEOGL", "VEOGR",
+    "HEOG", "VEOG", "HEOGL", "ECG", "GSR", "HEOGR", "VEOGL", "VEOGR",
     "GSR", "ECG", "LE", "RE", "Ne", "Ma",
     "DIN1", "RSTR", "STRT", "t001", "t002", "t003",
     "t004", "t005", "END+",
-]
 
 PROCESS_COLUMNS = [
     "n_bad_chans",
