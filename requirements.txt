@@ -1,18 +1,17 @@
-numpy>=1.22.4
-pandas>=2.1.1
-scipy>=1.8.0
-scikit-learn>=1.2.2
-statsmodels>=0.14.1
-pingouin>=0.6.0
-
-matplotlib>=3.6
-seaborn>=0.12
-
-mne>=1.11
-mne-bids>=0.18
-mne-icalabel>=0.8
-pyprep>=0.4.3
-pycrostates>=0.6.1
-neurokit2>=0.2.10
-
-joblib>=1.2
+numpy>=2.0,<3
+pandas>=2.2,<3
+scipy>=1.13,<2
+matplotlib>=3.10,<3.12
+seaborn>=0.13,<0.14
+joblib>=1.4
+mne==1.12.1
+mne-bids==0.19.0
+mne-icalabel==0.9.0
+onnxruntime
+pyprep==0.7.1
+pingouin==0.6.1
+patsy>=1.0
+statsmodels==0.14.6
+# Study revision with min_corr support. Requires Git.
+pycrostates @ git+https://github.com/vferat/pycrostates.git@2ef09d29670bbf518e328c9767eb123eff7f4b83
+tqdm>=4.66

@@ -1,169 +1,53 @@
-# EEG Microstate Analysis Pipeline
+# EEG microstates in experimental and clinical pain
 
-This repository contains a reproducible Python workflow for EEG preprocessing, microstate clustering, template alignment, backfitting, temporal and transition metrics, topographic comparisons, and group-level statistical analyses across pain cohorts and matched controls.
+This workflow compares experimental oral pain, non-chronic back pain and chronic back pain with eyes closed or open. All eight datasets use the same six pooled templates (A–F) for backfitting.
 
-The pipeline uses **MNE-Python**, **MNE-BIDS**, **PyPREP**, **ICLabel**, **Pycrostates**, **NeuroKit2**, **Pingouin**, and **statsmodels**.
+## Setup
 
----
+Use a dedicated Python environment with Git installed. From the repository root, run
 
-## Cohorts
-
-The workflow supports six groups:
-
-- `Cap`: experimentally induced capsaicin pain
-- `Cap-MC`: matched controls for Cap
-  
-- `nCBP`: non-chronic back pain
-- `nCBP-MC`: matched controls for nCBP
-  
-- `CBP`: chronic back pain
-- `CBP-MC`: matched controls for CBP
-
-nCBP, nCBP-MC, CBP, and CBP-MC use group-specific templates. Cap and Cap-MC are backfitted using a shared pooled template.
-
----
-
-## Workflow
-
-### 1. EEG preprocessing
-
-The preprocessing script:
-
-- loads EEG data using MNE-BIDS
-- removes non-EEG channels
-- crops recordings to a maximum of 5 minutes
-- applies notch and 1–100 Hz filtering
-- resamples data to 250 Hz
-- detects bad channels using PyPREP
-- applies average referencing
-- performs extended Infomax ICA
-- removes artifactual components identified by ICLabel
-- annotate bad segments
-- interpolates bad channels
-- saves cleaned continuous EEG
-
-For microstate analyses, subjects with more than 10 detected bad channels are excluded.
-
-### 2. Subject-level clustering
-
-For each included subject:
-
-- cleaned EEG is low-pass filtered at 40 Hz and resampled to 125 Hz
-- GFP peaks are extracted with a minimum distance of 10 ms
-- up to 1,000 GFP peaks are randomly selected
-- ModKMeans is fitted for `k = 3–8`
-- 100 random initializations are tested for each k
-- the best initialization is selected using maximum GEV
-- optimal k is identified from the knee of the GEV curve
-
-Saved clustering metrics include GEV, silhouette, Calinski–Harabasz, Dunn, and Davies–Bouldin scores.
-
-### 3. Group-level clustering
-
-Optimal subject-level maps are concatenated and clustered at the group level.
-
-For each k from 3 to 8:
-
-- 200 random initializations are tested
-- the model with the highest GEV is retained
-- group templates, fitted models, quality metrics, and figures are saved
-- the optimal number of microstates was selected based on when the increase in GEV for one number of microstates (relative to the previous number of microstates) was <5%.
-
-### 4. Backfitting and metrics
-
-The aligned five-state templates are backfitted to continuous EEG using Pycrostates segmentation.
-
-The following subject-level metrics are extracted for each microstate:
-
-- mean duration
-- occurrence rate
-- time coverage
-- GEV
-- transition probabilities
-
-Subject-level topographies are also retained for topographic comparison.
-
-### 5. Statistical analyses
-
-The analysis includes:
-
-- pairwise comparisons between each pain group and its matched control
-- FDR correction for multiple testing
-- transition-probability comparisons
-- permutation-based TANOVA using Global Map Dissimilarity
-- mixed/repeated-measures analyses of temporal metrics
-- GEE models comparing pain-related differences across cohorts
-- OLS regressions testing associations with pain intensity
-
----
-
-## Main Dependencies
-
-- Python ≥ 3.9
-- MNE-Python
-- MNE-BIDS
-- PyPREP
-- MNE-ICLabel
-- Pycrostates
-- NeuroKit2
-- NumPy, pandas, SciPy
-- scikit-learn
-- Pingouin
-- statsmodels
-- matplotlib, seaborn
-- joblib
-
----
-
-## Repository Structure
-
-```text
-project/
-├── raw_data_ncbp/
-├── raw_data_ncbpmc/
-├── raw_data_cap/
-├── raw_data_capmc/
-├── raw_data_cbp/
-├── raw_data_cbpmc/
-│
-├── 01_preprocessing.py
-├── 02_microstates.py
-│
-└── derivatives/
-    ├── preprocess_ncbp/
-    ├── preprocess_ncbpmc/
-    ├── preprocess_cap/
-    ├── preprocess_capmc/
-    ├── preprocess_cbp/
-    ├── preprocess_cbpmc/
-    │
-    ├── microstate_ncbp/
-    ├── microstate_ncbpmc/
-    ├── microstate_cap/
-    ├── microstate_capmc/
-    ├── microstate_cap_capmc_pooled/
-    ├── microstate_cbp/
-    ├── microstate_cbpmc/
-    │
-    └── GROUP_COMPARISION/
-        ├── "PREPOCESSING_COMPARISON"/
-        └── "MICROSTATE_COMPARISON"/
+```powershell
+python -m pip install -r requirements.txt
+$env:EEG_PROJECT_ROOT = 'D:/path/to/EEG_projects'
+python -m Scripts.01_preprocessing
 ```
 
----
+Place eligible BIDS recordings under `RAW/` in the project folder. [config.py](config.py) lists the group folders and tasks. Use the same subject ID for both oral conditions.
 
-## Main Outputs
+For GEE, provide `demographic_data_all_groups.csv` at the project root with one row per recording and columns `Group`, `subject`, `Subject_Model`, `Age` and `Sex`. Use the group names in [config.py](config.py) and one verified `Subject_Model` per person across all datasets. Keep EEG and participant data outside Git.
 
-- cleaned EEG files and preprocessing reports
-- preprocessing QC tables
-- subject- and group-level microstate maps
-- fitted ModKMeans models
-- optimal-k summaries and clustering metrics
-- labelled A–E group templates
-- subject-level segmentation figures
-- temporal microstate metrics
-- transition matrices and heatmaps
-- TANOVA and group-comparison tables
-- GEE and OLS as pain-intensity regression results
--  SVG figures (dpi=600)
+## Run the workflow
 
+Use `python -m Scripts.<filename>` without the `.py` extension. Each plotting script reads saved results.
+
+| Scripts | Purpose |
+| --- | --- |
+| 01–03 | Preprocess EEG, summarize quality and plot it |
+| 04 | Fit individual microstates |
+| 05 | Fit group microstates |
+| 06 | Fit pooled microstates |
+| 07 | Compare five clustering runs, optional |
+| 08–10 | Inspect maps, assign A–F labels and plot topographies |
+| 11 | Backfit the six pooled templates |
+| 12–13 | Test topographies with TANOVA and plot dissimilarity |
+| 14–15 | Test and plot transition probabilities |
+| 16–18 | Run temporal permutations, draw the heatmap and plot distributions |
+| 19–20 | Fit and plot transition GEE contrasts |
+| 21–22 | Fit temporal GEE models and draw the original-scale heatmap |
+| 23–24 | Check distributions and plot diagnostics |
+
+Run 1 is the default. Skip 07 for a single run. For five runs, set `EEG_RUN` to each value from 1 to 5 and repeat 04–06 before 07.
+
+Inspect the numbered pooled maps from 08. Give 09 the zero-based indices in A–F order. This example uses the archived Run 1 order. Verify labels again after clustering.
+
+```powershell
+python -m Scripts.08_clustering_plots
+python -m Scripts.09_align_templates --order 0 4 5 3 1 2
+python -m Scripts.10_topography_plots
+```
+
+Results go under `derivatives/EEG_microstates/`. Use `EEG_RESULTS_DIR` for a fresh output folder and `EEG_PREPROCESS_DIR` to reuse cleaned recordings. Script 11 recomputes backfitting. Script 16 can start from `pooled_k6_temporal_long_all_groups.csv` in the run's `MICROSTATE_COMPARISON_6K/` folder.
+
+Temporal tests use 10,000 permutations with seed 20261215. Oral tests flip signs of mean-centered paired differences. Clinical tests shuffle participant profiles. BH correction covers four interactions and 24 post hoc tests separately per comparison. Each seeded clustering fit uses 100 internal starts, as in the study code.
+
+Run synthetic checks with `python -m unittest discover -s tests -v`.
