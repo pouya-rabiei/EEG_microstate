@@ -38,7 +38,9 @@ Use `python -m Scripts.<filename>` without the `.py` extension. Each plotting sc
 
 Run 1 is the default. Skip 07 for a single run. For five runs, set `EEG_RUN` to each value from 1 to 5 and repeat 04–06 before 07.
 
-Inspect the numbered pooled maps from 08. Give 09 the zero-based indices in A–F order. This example uses the archived Run 1 order. Verify labels again after clustering.
+Scripts 04–06 select the first k where adding one more microstate increases GEV by less than 5% relative to GEV at k. If no gain falls below 5%, they select the largest k tested. In selection tables, `relative_gain` at k refers to the step from k to k+1. The final row has no next gain.
+
+The downstream analysis uses six maps even if the pooled rule selects another k. Check the pooled selection before continuing. Inspect the numbered pooled maps from 08. Give 09 the zero-based indices in A–F order. This example uses the archived Run 1 order. Verify labels again after clustering.
 
 ```powershell
 python -m Scripts.08_clustering_plots

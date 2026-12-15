@@ -17,9 +17,20 @@ from scipy.optimize import linear_sum_assignment
 from config import JOBS, K, RUN, model_dir
 
 
+def gain_to_next(gev):
+    """Relative gain from k to k+1, indexed by k. The last k has no next gain."""
+    gev = gev.sort_index()
+    if (gev.empty or not gev.index.is_unique or not np.all(np.diff(gev.index) == 1)
+            or not np.isfinite(gev).all() or (gev <= 0).any()):
+        raise ValueError("Expected positive finite GEV for consecutive, unique k values")
+    return gev.pct_change(fill_method=None).shift(-1)
+
+
 def select_k(gev):
-    gain = gev.sort_index().pct_change()
-    below = gain[gain < .05]
+    """Keep the first k whose next gain is below 5%, or the largest k tested."""
+    gain = gain_to_next(gev)
+    # An exactly 5% increase can round just below the cutoff in binary arithmetic.
+    below = gain[(gain < 0.05) & ~np.isclose(gain, 0.05, rtol=0, atol=1e-15)]
     return int(below.index[0] if len(below) else gain.index[-1])
 
 
@@ -73,7 +84,7 @@ def fit_level(maps, info, folder, prefix, seeds):
             rows.append(dict(k=k, GEV=winner.GEV_, best_seed=best))
     table = pd.DataFrame(rows).set_index("k")
     chosen = select_k(table.GEV)
-    table["relative_gain"] = table.GEV.pct_change()
+    table["relative_gain"] = gain_to_next(table.GEV)
     table["selected"] = table.index == chosen
     table.to_csv(folder / f"{prefix}_selection.csv")
     return chosen

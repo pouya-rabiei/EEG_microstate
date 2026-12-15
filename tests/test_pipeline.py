@@ -11,7 +11,7 @@ import pandas as pd
 from scipy.stats import ttest_rel
 from statsmodels.stats.multitest import multipletests
 
-from clustering import match, select_k
+from clustering import gain_to_next, match, select_k
 from config import FOLDERS, METRICS, STATES
 
 temporal = import_module("Scripts.16_temporal_statistics")
@@ -19,8 +19,20 @@ transitions = import_module("Scripts.14_transition_statistics")
 
 
 class PipelineTests(unittest.TestCase):
-    def test_elbow_and_matching(self):
-        self.assertEqual(select_k(pd.Series([.5, .6, .625, .65], index=range(3, 7))), 5)
+    def test_first_small_gain_to_next_k(self):
+        gev = pd.Series([.5, .6, .625, .65], index=range(3, 7))
+        self.assertEqual(select_k(gev.iloc[::-1]), 4)
+        self.assertAlmostEqual(gain_to_next(gev).loc[4], .025 / .6)
+        self.assertTrue(np.isnan(gain_to_next(gev).loc[6]))
+        self.assertEqual(select_k(pd.Series([.7, .72, .73], index=[3, 4, 5])), 3)
+
+    def test_strict_cutoff_and_fallback(self):
+        self.assertEqual(select_k(pd.Series([.80, .84, .85], index=[3, 4, 5])), 4)
+        self.assertEqual(select_k(pd.Series([.50, .60, .70], index=[3, 4, 5])), 5)
+        with self.assertRaises(ValueError):
+            select_k(pd.Series([.50, .51], index=[3, 5]))
+
+    def test_matching(self):
         maps = np.random.default_rng(0).normal(size=(3, 20))
         order, r = match(maps, -maps[[2, 0, 1]])
         np.testing.assert_array_equal(order, [1, 2, 0])
