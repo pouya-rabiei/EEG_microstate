@@ -117,7 +117,7 @@ def preprocess_subject(sub_id, group_key, group_info, datapath, derivpath, keep_
     raw.resample(250, verbose="ERROR")
 
     # PyPREP bad-channel detection
-    noisy_detector = NoisyChannels(raw, random_state=42)
+    noisy_detector = NoisyChannels(raw)
     noisy_detector.find_all_bads(
         ransac=True
     )

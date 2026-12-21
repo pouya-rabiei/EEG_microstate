@@ -31,3 +31,13 @@ figures/
 *.png
 *.svg
 *.pdf
+Private_data/
+Results/
+Figures/
+*.pptx
+*.tiff
+*.tif
+*.mat
+*.h5
+*.sav
+*.html

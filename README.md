@@ -1,55 +1,53 @@
-# EEG microstates in experimental and clinical pain
+# EEG microstates
 
-This workflow compares experimental oral pain, non-chronic back pain and chronic back pain with eyes closed or open. All eight datasets use the same six pooled templates (A–F) for backfitting.
+Run 1 with five microstates is the primary analysis. Runs 2–5 measure stability.
+The four- and six-state sensitivity analyses use Run 1 only.
 
 ## Setup
 
-Use a dedicated Python environment with Git installed. From the repository root, run
+Use Python 3.14 and Git. From this folder in PowerShell, set the path to your private study folder.
 
 ```powershell
 python -m pip install -r requirements.txt
-$env:EEG_PROJECT_ROOT = 'D:/path/to/EEG_projects'
-python -m Scripts.01_preprocessing
+$env:EEG_PROJECT_ROOT = "D:\EEG_microstates_data"
+$env:EEG_JOBS = "4"
 ```
 
-Place eligible BIDS recordings under `RAW/` in the project folder. [config.py](config.py) lists the group folders and tasks. Use the same subject ID for both oral conditions.
+See [Data setup](DATA.md) for the folder structure. EEG recordings, participant data and fitted models are private.
 
-For GEE, provide `demographic_data_all_groups.csv` at the project root with one row per recording and columns `Group`, `subject`, `Subject_Model`, `Age` and `Sex`. Use the group names in [config.py](config.py) and one verified `Subject_Model` per person across all datasets. Keep EEG and participant data outside Git.
+## Run the analysis
 
-## Run the workflow
-
-Use `python -m Scripts.<filename>` without the `.py` extension. Each plotting script reads saved results.
-
-| Scripts | Purpose |
-| --- | --- |
-| 01–03 | Preprocess EEG, summarize quality and plot it |
-| 04 | Fit individual microstates |
-| 05 | Fit group microstates |
-| 06 | Fit pooled microstates |
-| 07 | Compare five clustering runs, optional |
-| 08–10 | Inspect maps, assign A–F labels and plot topographies |
-| 11 | Backfit the six pooled templates |
-| 12–13 | Test topographies with TANOVA and plot dissimilarity |
-| 14–15 | Test and plot transition probabilities |
-| 16–18 | Run temporal permutations, draw the heatmap and plot distributions |
-| 19–20 | Fit and plot transition GEE contrasts |
-| 21–22 | Fit temporal GEE models and draw the original-scale heatmap |
-| 23–24 | Check distributions and plot diagnostics |
-
-Run 1 is the default. Skip 07 for a single run. For five runs, set `EEG_RUN` to each value from 1 to 5 and repeat 04–06 before 07.
-
-Scripts 04–06 select the first k where adding one more microstate increases GEV by less than 5% relative to GEV at k. If no gain falls below 5%, they select the largest k tested. In selection tables, `relative_gain` at k refers to the step from k to k+1. The final row has no next gain.
-
-The downstream analysis uses six maps even if the pooled rule selects another k. Check the pooled selection before continuing. Inspect the numbered pooled maps from 08. Give 09 the zero-based indices in A–F order. This example uses the archived Run 1 order. Verify labels again after clustering.
+If you already have the full backfitting outputs for the seven solutions, use `python run.py reproduce` to regenerate the statistics, tables and figures. To start from raw recordings, run these steps in order.
 
 ```powershell
-python -m Scripts.08_clustering_plots
-python -m Scripts.09_align_templates --order 0 4 5 3 1 2
-python -m Scripts.10_topography_plots
+python run.py preprocess
+python run.py cluster
+# Review the pooled map order in Scripts/labels.py before continuing.
+python run.py backfit
+python run.py statistics
+python run.py figures
 ```
 
-Results go under `derivatives/EEG_microstates/`. Use `EEG_RESULTS_DIR` for a fresh output folder and `EEG_PREPROCESS_DIR` to reuse cleaned recordings. Script 11 recomputes backfitting. Script 16 can start from `pooled_k6_temporal_long_all_groups.csv` in the run's `MICROSTATE_COMPARISON_6K/` folder.
+Each fit tests k = 3–8. The first k with a relative GEV gain below 5% from k to k + 1 is selected. If no gain meets the rule, the largest tested k is retained. Selection is separate for each recording, group and pooled fit.
 
-Temporal tests use 10,000 permutations with seed 20261215. Oral tests flip signs of mean-centered paired differences. Clinical tests shuffle participant profiles. BH correction covers four interactions and 24 post hoc tests separately per comparison. Each seeded clustering fit uses 100 internal starts, as in the study code.
+## Find the code
 
-Run synthetic checks with `python -m unittest discover -s tests -v`.
+| Analysis | Files in [Scripts](Scripts) |
+|---|---|
+| Preprocessing, recording, group and pooled maps | 01–04, clustering.py |
+| Labeling, individual maps and backfitting | 05–07, labels.py, backfit.py |
+| Four- and six-state analyses | backfit_run1.py, topographies.py, collect.py, maps.py |
+| Stability and equal-group subsampling | stability.py, balance.py |
+| TANOVA, transitions, temporal profiles and follow-up tests | permutation_tests.py |
+| GEE and preprocessing QC | gee.py, gee_tests.py |
+| Supplementary tables S1–S30 | summarize.py, paper_tables.py |
+| Main figures 1–4 | fig1_data.py, fig1_overview.py, main_figure_2.py, reference_heatmaps.py |
+| Supplementary figures S1–S16 | diagnostics.py, effects.py, rainclouds.py, maps.py |
+
+The primary eOP comparison is paired. A separate analysis treats the two conditions as independent. Permutation tests use 10,000 permutations. All four temporal outcomes use log-scale GEE. Transition GEE uses probabilities.
+
+## Outputs
+
+- `Results/Tables` contains the numbered supplementary CSVs. Full estimates are in `Results/Run_1` through `Run_5`, `k4` and `k6`.
+- `Figures` contains the supplementary figures, including raincloud plots S9–S12. Figures 2–4 are in Main_SVG and Main_TIFF. Heatmap colors show direction and numbers show absolute t or z values. Install Inkscape for heatmap TIFF export.
+- Figure 1 uses the original artwork and an example recording. See [Data setup](DATA.md) and run `python run.py overview` separately.

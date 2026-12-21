@@ -1,1 +1,1 @@
-"""Run the numbered stages with python -m Scripts.<name> from the repository root."""
+"""EEG microstate study scripts. Use run.py from the repository root."""
