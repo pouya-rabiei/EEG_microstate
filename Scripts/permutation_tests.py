@@ -1,7 +1,8 @@
 """Joint row permutations preserve all state, channel and transition dependencies."""
 import numpy as np
 import pandas as pd
-from config import K, RUN, RESULTS, PAIRS, PERMUTATIONS, STATES, METRICS
+from scipy.stats import t as student
+from config import PUBLIC, K, RUN, RESULTS, PAIRS, PERMUTATIONS, STATES, METRICS
 from records import temporal, transitions, correct, samples
 
 def assignments(rng,n,m,paired):
@@ -62,6 +63,22 @@ def p_mc(stat):
     assert len(stat)==PERMUTATIONS+1 and np.isfinite(stat).all()
     return (1+np.sum(stat[1:]>=stat[0]-1e-12,axis=0))/len(stat)
 
+def effect_size(x, y, paired):
+    """Cohen's d and 95% CI for the unstandardized mean difference."""
+    n, m = len(x), len(y)
+    delta = x.mean() - y.mean()
+    if paired:
+        se = (x - y).std(ddof=1) / np.sqrt(n)
+        df = n - 1
+    else:
+        u, v = x.var(ddof=1) / n, y.var(ddof=1) / m
+        se = np.sqrt(u + v)
+        df = (u + v)**2 / (u**2 / (n - 1) + v**2 / (m - 1))
+    sd = np.sqrt(((n - 1)*x.var(ddof=1) + (m - 1)*y.var(ddof=1)) / (n + m - 2))
+    margin = student.ppf(.975, df) * se
+    return dict(d=delta / sd, lo=delta - margin, hi=delta + margin)
+
+
 def run(independent=False):
     folder=RESULTS/'independent_eOP' if independent else RESULTS
     folder.mkdir(exist_ok=True)
@@ -94,13 +111,18 @@ def run(independent=False):
         a,b=values[:n].mean(0),values[n:].mean(0)
         shared=dict(Comparison=g+'_vs_'+c,Design='Paired' if paired else 'Independent',n_perm=PERMUTATIONS)
         count=dict(Group1=g,Group2=c,n_Group1=n,n_Group2=m)
+        def sensitivity_effect(j):
+            if K == 5:
+                return {}  # The five-state effects are calculated in effects.py.
+            return effect_size(values[:n, j], values[n:, j], paired)
+
         for j,state in enumerate(STATES):
             topo.append(dict(**shared,**count,Microstate=state,GMD_obs=h[0,j],r_obs=1-h[0,j]**2/2,p_perm=ph[j]))
         for j,label in enumerate(tr.columns,4*K):
             src,dst=label.split('_to_')
             edges.append(dict(**shared,**count,From=src,To=dst,Transition=label,
                 mean_Group1=a[j],mean_Group2=b[j],mean_diff_Group1_minus_Group2=a[j]-b[j],
-                t_value=t[0,j],p_value=pt[j]))
+                t_value=t[0,j],p_value=pt[j],**sensitivity_effect(j)))
         for i,metric in enumerate(METRICS):
             ff=f[0,i]
             interactions.append(dict(**shared,Metric=metric,F=ff,partial_eta2=ff/(ff+(n-1 if paired else n+m-2)),p_value=pf[i]))
@@ -108,7 +130,7 @@ def run(independent=False):
                 j=K*i+k
                 post.append(dict(**shared,Metric=metric,Microstate=state,n_pain=n,n_control=m,
                     mean_pain=a[j],mean_control=b[j],mean_diff_pain_minus_control=a[j]-b[j],
-                    t_value=t[0,j],p_value=pt[j]))
+                    t_value=t[0,j],p_value=pt[j],**sensitivity_effect(j)))
     for rows,filename,size in [(edges,'transitions',K*(K-1)),
             (post,'NHST_temporal_posthoc',4*K),(interactions,'NHST_temporal_omnibus',4),
             (topo,'TANOVA',K)]:
@@ -116,7 +138,12 @@ def run(independent=False):
         if K == 5:
             filename = {"TANOVA": "TANOVA_independent_subject_k5_GMD_results",
                         "transitions": "NHST_transition_probability_stats_pooled_k5"}.get(filename, filename)
-        correct(pd.DataFrame(rows),'Comparison',size,*args).to_csv(folder/(filename+'.csv'),index=False)
+        result = correct(pd.DataFrame(rows), 'Comparison', size, *args)
+        result.to_csv(folder / (filename + '.csv'), index=False)
+        if K != 5:
+            dest = PUBLIC / "independent_eOP" if independent else PUBLIC
+            dest.mkdir(exist_ok=True)
+            result.to_csv(dest / (filename + '.csv'), index=False)
 if __name__=='__main__':
     run()
     run(True)

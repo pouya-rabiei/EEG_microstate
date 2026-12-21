@@ -1,35 +1,49 @@
 # EEG microstates
 
-The primary analysis uses five states from Run 1. Runs 2–5 assess stability. The four- and six-state sensitivity analyses use Run 1.
+Run 1 with five microstates is the primary analysis. Runs 2–5 assess stability. The four- and six-state sensitivity analyses use Run 1.
 
-## Run in PowerShell
+## Setup
 
-Set the path to your private [study data](DATA.md). Use Python 3.14 and Git.
+Use Python 3.14 and Git. In PowerShell, set the path to your [private study folder](DATA.md).
 
 ```powershell
 python -m pip install -r requirements.txt
 $env:EEG_PROJECT_ROOT = "D:\EEG_microstates_data"
 ```
 
-If you already have the backfitting results, run `python run.py reproduce` for the analyses and plots. To redraw plots from saved statistics, run `python run.py figures`.
+## Run the pipeline
 
-Starting from raw EEG, run these commands in order.
+Start at the first step you need. With saved backfitting results, start at **statistics**.
 
-```powershell
-python run.py preprocess
-python run.py cluster
-# Confirm the pooled labels in Scripts/labels.py before backfitting.
-python run.py backfit
-python run.py reproduce
-```
+| Step | Command |
+| --- | --- |
+| Preprocess raw EEG | `python run.py preprocess` |
+| Fit recording, group and pooled maps | `python run.py cluster` |
+| Apply the [manual labels](Scripts/labels.py) and backfit | `python run.py backfit` |
+| Run main and sensitivity analyses | `python run.py statistics` |
+| Draw Figures 2–4 and S1–S16 | `python run.py figures` |
+| Draw Figure 1 with [original artwork](DATA.md) | `python run.py overview` |
 
-## Analyses and plots
+Review the pooled map order before backfitting. The first k with a relative GEV gain below 5% from k to k + 1 is selected.
 
-- Scripts 01–07 handle preprocessing, recording, group and pooled maps, labeling and recording metrics.
-- `permutation_tests.py` runs TANOVA, temporal and transition tests. `gee_tests.py` runs GEE and preprocessing QC. All four temporal measures use log-scale GEE.
-- `stability.py` and `balance.py` assess repeatability and equal group sizes. `verify_export.py` calculates effect sizes and checks the k = 4 and k = 6 results. `validate.py` is an optional check for k = 5.
-- `main_figure_2.py` draws the topographies. `reference_heatmaps.py` draws Figures 3 and 4. Install Inkscape for heatmap TIFFs.
-- `diagnostics.py` draws S1–S7 and the box plots S9–S12. `effects.py` draws S8 and S13–S14. `maps.py` draws S15–S16.
-- Figure 1 requires the original illustrations. See [setup](DATA.md) and run `python run.py overview`.
+## Heatmaps
 
-Statistics are saved in `Results` and plots in `Figures` under your study folder.
+Run any panel separately after the statistics step.
+
+| Panel | Command |
+| --- | --- |
+| 3A · Transition probabilities | `python Scripts/transition_heatmap.py` |
+| 3B · Transition GEE | `python Scripts/transition_gee_heatmap.py` |
+| 4A · Temporal measures | `python Scripts/temporal_heatmap.py` |
+| 4B · Temporal GEE | `python Scripts/temporal_gee_heatmap.py` |
+
+Run `python Scripts/main_heatmaps.py` for all four panels and both combined figures. Editable SVGs go to `Figures/Main_SVG`. Install Inkscape for TIFF export.
+
+## Other scripts
+
+- [Permutation tests](Scripts/permutation_tests.py) cover topographies, transitions and temporal outcomes. The paired eOP comparison is also repeated with independent groups.
+- [GEE models](Scripts/gee_tests.py) use log-transformed temporal measures and untransformed transition probabilities. They include the preprocessing QC analyses.
+- [Stability](Scripts/stability.py) compares runs. [Balanced sampling](Scripts/balance.py) repeats the pooled fit with equal group contributions.
+- [Topographies](Scripts/main_figure_2.py), [diagnostics and box plots](Scripts/diagnostics.py), [effect plots](Scripts/effects.py) and [sensitivity maps](Scripts/maps.py) generate the remaining plots.
+
+Results and figures stay in the private study folder.

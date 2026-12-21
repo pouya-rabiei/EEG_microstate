@@ -1,16 +1,12 @@
-"""Regenerate editable Run 1 five-state heatmaps with signed t and z statistics."""
-from pathlib import Path
+"""Shared SVG styling for the four heatmap panels."""
 from lxml import etree as et
 import matplotlib as mpl
 from matplotlib.colors import to_hex
 import pandas as pd
 import numpy as np
-from PIL import Image, ImageFont
-from zipfile import ZipFile, ZIP_DEFLATED
-import subprocess, shutil, json
-from config import ROOT
-data=ROOT/'Results'/'Run_1'
-out=ROOT/'Figures'/'Main_SVG'
+from config import RESULTS as data, FIG
+
+out = FIG / "Main_SVG"
 out.mkdir(exist_ok=True)
 ns='http://www.w3.org/2000/svg'
 states=list('ABCDE')
@@ -26,10 +22,8 @@ class Figure:
     self.n=n
     self.root=et.Element('{'+ns+'}svg',nsmap={None:ns},width=str(w),height=str(h),viewBox=f'0 0 {w} {h}')
     self.defs=et.SubElement(self.root,'defs')
-    self.path=out/f'Fig{n}.svg'
     self.cmap=mpl.colormaps['RdBu_r' if n==3 else 'BrBG_r']
     self.rect(self.root,0,0,w,h,'white')
-    self.records=[]
  def group(self,parent,key):
     return et.SubElement(parent,'g',id=key)
  def rect(self,parent,x,y,w,h,color,stroke='none',lw=0):
@@ -93,65 +87,20 @@ class Figure:
             self.text(box,a+cw/2,b+ch*.52,val,number-1,True,fg)
             if sig:
                 self.text(box,a+cw-4,b+ch*.20+(2.6 if ch<55 else 1.6),sig,number*1.18,True,fg,anchor='end')
-            self.records.append((self.part,idx,i,j,val,sig))
     for (i,j),p in np.ndenumerate(q):
         if p<.05:self.rect(g,x+j*cw+.45,y+i*ch+.45,cw-.9,ch-.9,'none','#101010',2.0)
- def save(self):
-    et.ElementTree(self.root).write(str(self.path),encoding='UTF-8',xml_declaration=True,pretty_print=True)
-    svg=et.parse(str(self.path))
-    ids=[s.get('id') for s in svg.iter() if s.get('id')]
-    assert len(set(ids))==len(ids)
-    assert len(self.records)==200
-    assert not svg.findall('.//{*}image')
-    for letter,k,i,j,val,sig in self.records:
-        cell=svg.find(f'.//*[@id="cell-{letter}-{k+1}-{i+1}-{states[j]}"]')
-        assert [t.text for t in cell.findall('{*}text')]==[val]+([sig] if sig else [])
-    counts=[sum(bool(s) for l,k,i,j,v,s in self.records if l==part) for part in 'AB']
-    print(self.path.name,counts,len(svg.findall('.//{*}text')),flush=True)
-def read(name,n):
-    t=pd.read_csv(data/(name+'.csv'))
-    assert len(t)==n
-    return t
-def draw3():
-    f=Figure(3,1330,1270)
-    for b in [0,1]:
-        f.header(b,[40,462][b],['Microstate transition probability differences between pain and control conditions','Across-pain-type differences in microstate transition probabilities'][b],25.5)
-        t=read(['NHST_transition_probability_stats_pooled_k5','GEE_transition_across_pair_difference_contrasts'][b],[80,120][b])
-        for k,key in enumerate([pairs,contrasts][b]):
-            z=t[t[['Comparison','Contrast'][b]]==key]
-            assert len(z)==20
-            def m(col):return z.pivot(index='From',columns='To',values=col).loc[states,states].to_numpy()
-            v=m(['t_value','z_value'][b])
-            q=m(['p_corrected','p_FDR_within20'][b])
-            if b:
-                f.matrix(k,70+(k%3)*404,527+(k//3)*390,58,58,label(key),states,v,q,18.6,22,17,(24+(k%3)*404,'From'))
-            else:
-                f.matrix(k,65+295*k,114,49,49,label(key),states,v,q,16.5,21.5,17,(28,'From') if k==0 else None,k==0)
-        if b:f.bar(1212,601,505,23,18)
-        else:f.bar(1224,129,215,21,16)
-    f.save()
-def draw4():
-    f=Figure(4,1600,900)
-    for b in [0,1]:
-        f.header(b,[32,452][b],['Temporal microstate differences between pain and matched control','Across-pain-type differences in temporal microstate metrics'][b],24.5)
-        t=read(['NHST_temporal_posthoc','GEE_temporal_across_pair_difference_contrasts'][b],[80,120][b])
-        if b:assert t.Scale.eq('Log').all()
-        for k,key in enumerate([pairs,metrics][b]):
-            if b:
-                sel=t[t.Metric==key]
-                rows=contrasts
-                labs=[label(c) for c in rows]
-            else:
-                sel=t[t.Comparison==key]
-                rows=metrics
-                labs=['GEV','Mean duration (ms)','Occurrence (/s)','Time coverage (%)']
-            def m(col):return sel.pivot(index=['Metric','Contrast'][b],columns='Microstate',values=col).loc[rows,states].to_numpy()
-            v=m(['t_value','z_value'][b])
-            q=m('p_corrected')
-            ylab=(18,['Temporal metric','Difference-of-differences contrast'][b]) if k==0 else None
-            f.matrix(k,187+335*k,[89,531][b],60, [62,50][b],names[k] if b else label(key),labs,v,q,19,22,16.3,ylab,k==0)
-        f.bar(1511,[95,537][b],[236,288][b],20,17)
-    f.save()
-if __name__=='__main__':
-    draw3()
-    draw4()
+
+ def save(self, panel=""):
+    if panel:
+        # Crop the standalone SVG to the same panel bounds as the manuscript.
+        top, bottom = {3: (421, 1270), 4: (420, 900)}[self.n]
+        y, height = (0, top) if panel == "A" else (top, bottom - top)
+        self.root.set("viewBox", f"0 {y} {self.root.get('width')} {height}")
+        self.root.set("height", str(height))
+    path = out / f"Fig{self.n}{panel}.svg"
+    et.ElementTree(self.root).write(str(path), encoding="UTF-8", xml_declaration=True, pretty_print=True)
+    print(path)
+
+
+def read(name):
+    return pd.read_csv(data / (name + ".csv"))

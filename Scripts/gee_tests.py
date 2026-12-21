@@ -2,7 +2,7 @@
 import pandas as pd
 import numpy as np
 from scipy.stats import skew
-from config import K, NAMES, METRICS, RESULTS, STATES
+from config import PUBLIC, K, NAMES, METRICS, RESULTS, STATES
 from records import transitions, temporal, QC, correct
 from gee import fit, prepare, contrasts, effects, estimate
 
@@ -42,9 +42,9 @@ def analyze(temporal_outcome):
             table['exp_high']=np.exp(table.CI_high)
         if 'Contrast' in table:
             table=table.rename(columns=dict(beta='estimate_difference_of_differences',CI_low='CI95_low',CI_high='CI95_high'))
-        destination=RESULTS
-        destination.mkdir(exist_ok=True)
-        table.to_csv(destination/(filename+'.csv'),index=False)
+        table.to_csv(RESULTS / (filename + ".csv"), index=False)
+        if K != 5:
+            table.to_csv(PUBLIC / (filename + ".csv"), index=False)
     table = correct(pd.DataFrame(models),'Contrast',4*K if temporal_outcome else K*(K-1))
     if temporal_outcome:
         pd.DataFrame(diagnostics).to_csv(RESULTS/'residual_log.csv',index=False)
