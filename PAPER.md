@@ -24,7 +24,7 @@ Start at the first step you need. With saved backfitting results, start at **sta
 | Draw Figures 2–4 and S1–S16 | `python run.py figures` |
 | Draw Figure 1 with [original artwork](STUDY_DATA.md) | `python run.py overview` |
 
-Review the pooled map order before backfitting. The first k with a relative GEV gain below 5% from k to k + 1 is selected.
+The clustering stage runs `recording_maps.py`, `group_maps.py` and `pooled_maps.py` in order. Review the pooled map order before backfitting. The first k with a relative GEV gain below 5% from k to k + 1 is selected.
 
 ## Heatmaps
 

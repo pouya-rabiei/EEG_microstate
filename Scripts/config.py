@@ -1,4 +1,4 @@
-"""Paths, group definitions and settings shared by the numbered scripts."""
+"""Paths, group definitions and settings shared by the analysis scripts."""
 import os
 from pathlib import Path
 

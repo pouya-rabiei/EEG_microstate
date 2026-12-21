@@ -1,4 +1,4 @@
-"""K=5 analysis stages from 02_microstates_GEV_5pct_combined.py."""
+"""Align five-state subject maps to pooled templates for TANOVA."""
 import sys
 from backfit import OUT as basepath, ROOT as script_dir, ORDERS, GROUPS, groupdir, folder
 import argparse

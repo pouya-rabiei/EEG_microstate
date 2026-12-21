@@ -24,18 +24,18 @@ def main():
         parser.error("A project file is only used with analyze.")
     os.environ.pop("EEG_CONFIG", None)
     if args.stage=='preprocess':
-        call('01_preprocessing')
+        call('preprocessing')
     if args.stage=='cluster':
         for i in range(1,6):
-            for s in ['02_recording_maps','03_group_maps','04_pooled_maps']:
+            for s in ['recording_maps','group_maps','pooled_maps']:
                 call(s,run=i)
         print('Inspect pooled maps and confirm ORDERS in Scripts/labels.py before backfitting.')
     if args.stage=='backfit':
         for i in range(1,6):
-            call('05_label_maps',run=i)
-            call('06_subject_topographies',run=i)
+            call('label_maps',run=i)
+            call('subject_topographies',run=i)
         call('backfit','batch',os.getenv('EEG_JOBS','4'))
-        for i in range(1,6):call('07_recording_metrics',run=i)
+        for i in range(1,6):call('recording_metrics',run=i)
         call('backfit_run1')
         for k in (4,6):
             call('topographies',k=k)

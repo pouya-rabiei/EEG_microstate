@@ -27,4 +27,4 @@ Results and figures go to the output folder you specified. Each project describe
 
 ## Reproduce the paper
 
-See [the paper workflow](PAPER.md) for preprocessing, five runs, sensitivity analyses and the four individual heatmap scripts. [summarize.py](Scripts/summarize.py) collects the paper’s results across runs. You can skip it for your own dataset.
+Run the stages in the order shown in [the paper workflow](PAPER.md) for preprocessing, five runs, sensitivity analyses and the four individual heatmaps. [summarize.py](Scripts/summarize.py) collects the paper’s results across runs. You can skip it for your own dataset.
