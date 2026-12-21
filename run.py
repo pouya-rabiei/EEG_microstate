@@ -10,7 +10,7 @@ def call(script,*args,run=1,k=5):
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('stage',choices=['preprocess','cluster','backfit','statistics','figures','reproduce','check','overview','tables'])
+    parser.add_argument('stage',choices=['preprocess','cluster','backfit','statistics','figures','reproduce','check','overview'])
     args=parser.parse_args()
     if args.stage=='preprocess':
         call('01_preprocessing')
@@ -39,8 +39,7 @@ def main():
                 call(s,k=k)
     if args.stage in ('figures','reproduce'):
         for i in range(1,6):call('diagnostics',run=i)
-        for s in ['effects','rainclouds','summarize','maps','main_figure_2','reference_heatmaps','export_tiff']:call(s)
-    if args.stage in ('tables','figures','reproduce'):call('paper_tables')
+        for s in ['effects','summarize','maps','main_figure_2','reference_heatmaps','export_tiff']:call(s)
     if args.stage=='overview':
         call('fig1_data')
         call('fig1_overview')

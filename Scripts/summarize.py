@@ -16,16 +16,18 @@ assert len(included)==len(demo)==qc.included.sum()
 assert demo.Subject_Model.nunique()==337 and len(demo)==601
 save(qc.groupby('Group').included.agg(['size','sum']).reset_index().rename(columns={'size':'screened','sum':'retained'}),'screening')
 save(demo.groupby('Subject_Model').Group.apply(lambda g:' + '.join(sorted(g))).value_counts().rename_axis('conditions').reset_index(name='n'),'overlap')
-clinical=read(OUT/'clinical.csv')
-cohort=included.merge(clinical,how='left',on=KEYS,validate='one_to_one')
-summary=[]
-for g in FOLDERS:
-    rows=cohort[cohort.Group==g]
-    for k in ['Age','Pain','n_bad_chans','n_removed_icas_total']+list(clinical.columns[2:]):
-        x=rows[k].dropna()
-        if len(x):
-            summary.append([g,k,len(x),x.mean(),x.std(),x.min(),x.max()])
-save(pd.DataFrame(summary,columns='Group Variable N Mean SD Min Max'.split()),'demographics')
+# Clinical descriptors are optional and do not affect EEG analyses or figures.
+if (OUT / 'clinical.csv').is_file():
+    clinical=read(OUT/'clinical.csv')
+    cohort=included.merge(clinical,how='left',on=KEYS,validate='one_to_one')
+    summary=[]
+    for g in FOLDERS:
+        rows=cohort[cohort.Group==g]
+        for k in ['Age','Pain','n_bad_chans','n_removed_icas_total']+list(clinical.columns[2:]):
+            x=rows[k].dropna()
+            if len(x):
+                summary.append([g,k,len(x),x.mean(),x.std(),x.min(),x.max()])
+    save(pd.DataFrame(summary,columns='Group Variable N Mean SD Min Max'.split()),'demographics')
 files=['TANOVA_independent_subject_k5_GMD_results','NHST_temporal_omnibus','NHST_temporal_posthoc','NHST_transition_probability_stats_pooled_k5','GEE_temporal_across_pair_difference_contrasts','GEE_transition_across_pair_difference_contrasts','qc_associations','qc_comparisons','temporal_distribution_tests','clinical_residual_normality','eOP_paired_difference_normality']
 unl=[];orders=[]
 for i in RUNS:

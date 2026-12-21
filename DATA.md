@@ -3,7 +3,7 @@
 Set EEG_PROJECT_ROOT to an absolute path outside the checkout. Use a new working directory for a fresh analysis. The original analysis used Python 3.14.6. Use only trusted model files.
 
 - RAW contains the original BIDS folders raw_data_cap, raw_data_capmc, raw_data_ncbp, raw_data_ncbpmc, raw_data_cbp and raw_data_cbpmc. The eye conditions share the CBP source folders.
-- Private_data contains the two CSVs below and the output of preprocessing, clustering and backfitting. To extract clinical.csv from the study source files, run `python Scripts/clinical.py "$env:EEG_PROJECT_ROOT\RAW"` after preprocessing. Supply the participant linkage and demographic file separately.
+- Private_data contains the demographic CSV and the output of preprocessing, clustering and backfitting. Optionally, to extract clinical.csv from the study source files, run `python Scripts/clinical.py "$env:EEG_PROJECT_ROOT\RAW"` after preprocessing. Supply the participant linkage and demographic file separately.
 - To resume after backfitting, keep the five complete MICROSTATE_N_run directories, k4 and k6 directories, preprocessing QC tables and metadata together under Private_data. The statistical scripts use the temporal and transition tables, individual map banks, group and pooled models, GEV tables and channel lists. A folder with only aggregate statistics is insufficient.
 
 - `demographic_data_all_groups.csv` has Group, subject, Subject_Model, Age, Sex and Pain. Subject_Model must consistently link the same person across datasets. The original study retained coded sex as a categorical predictor. Confirm its coding before assigning descriptive labels. Pain may be missing. The paired oral conditions must also share the same recording identifier in subject.
