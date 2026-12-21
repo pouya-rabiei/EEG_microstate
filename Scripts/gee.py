@@ -20,7 +20,7 @@ def prepare(data, qc=False, metadata=METADATA):
     if out.isna().any().any() or out.Subject_Model.str.strip().eq("").any():
         raise ValueError("Missing demographics, participant linkage, QC or outcome")
     out["Age_c"] = pd.to_numeric(out.Age) - pd.to_numeric(out.Age).mean()
-    out["Pair"] = out.Group.str.removesuffix("-MC")
+    out["Pair"] = out.Group.map({g: a for a, b, _, _ in PAIRS for g in (a, b)})
     out["Condition"] = np.where(out.Group.isin(NAMES), "Pain", "Control")
     if out.groupby("Subject_Model").Sex.nunique().gt(1).any():
         raise ValueError("Check sex coding for linked participants")
@@ -31,7 +31,7 @@ def prepare(data, qc=False, metadata=METADATA):
         if paired:
             common = left.index.intersection(right.index)
             if not left.loc[common].equals(right.loc[common]) or len(common) != len(overlap):
-                raise ValueError("Oral pairing and harmonized IDs disagree")
+                raise ValueError("Paired recording IDs and harmonized IDs disagree")
         elif overlap:
             raise ValueError(f"Overlapping participants in independent comparison {pain}")
     return out
@@ -61,9 +61,9 @@ def fit(data, outcome, *, log=False, qc=False):
 def effects(result):
     """Build pain minus control design rows at identical covariate values."""
     info = result.model.data.design_info
-    frame = result.model.data.frame.iloc[[0] * 8].copy()
+    frame = result.model.data.frame.iloc[[0] * (2 * len(NAMES))].copy()
     frame["Pair"] = np.repeat(NAMES, 2)
-    frame["Condition"] = ["Pain", "Control"] * 4
+    frame["Condition"] = ["Pain", "Control"] * len(NAMES)
     x = np.asarray(build_design_matrices([info], frame)[0])
     return dict(zip(NAMES, x[::2] - x[1::2]))
 

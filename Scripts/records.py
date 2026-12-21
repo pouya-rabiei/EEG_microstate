@@ -3,17 +3,43 @@ import numpy as np
 import pandas as pd
 from statsmodels.stats.multitest import multipletests
 
-from config import FOLDERS, K, METRICS, PREP, STATES, TEMPORAL, TRANSITIONS
+from config import OPTIONS, PROJECT, input_path, FOLDERS, K, METRICS, PREP, STATES, TEMPORAL, TRANSITIONS
 
 KEYS = ["Group", "subject"]
 QC = ["n_bad_chans", "n_removed_icas_total"]
 
 
 def read(path):
-    return pd.read_csv(path, dtype={"subject": str, "Subject_Model": str})
+    if not PROJECT:
+        return pd.read_csv(path, dtype={"subject": str, "Subject_Model": str})
+    # Metrics generated from EEG already use the internal names and comma delimiter.
+    if OPTIONS.get("recordings") and path in (TEMPORAL, TRANSITIONS):
+        return pd.read_csv(path, dtype={"Group": str, "subject": str, "Microstate": str,
+                                        "From": str, "To": str}, keep_default_na=False)
+    aliases = OPTIONS.get("columns", {})
+    if path.suffix.lower() == ".xlsx":
+        data = pd.read_excel(path, dtype=str, keep_default_na=False)
+    else:
+        sep = "\t" if path.suffix.lower() == ".tsv" else OPTIONS.get("delimiter", ",")
+        data = pd.read_csv(path, sep=sep, dtype=str, keep_default_na=False)
+    data = data.rename(columns=aliases)
+    if data.columns.duplicated().any():
+        raise ValueError(f"Duplicate column names after renaming in {path}")
+    for column in ["Group", "subject", "Subject_Model", "Microstate", "From", "To", "Sex"]:
+        if column in data:
+            data[column] = data[column].str.strip().replace("", np.nan)
+    for column in [*METRICS, *QC, "TransitionProbability", "Age"]:
+        if column in data:
+            data[column] = pd.to_numeric(data[column], errors="raise")
+    return data
 
 
 def quality():
+    if PROJECT:
+        qc = read(input_path("qc"))[KEYS + QC].copy()
+        if qc.duplicated(KEYS).any() or (qc[QC] < 0).any().any() or not np.isfinite(qc[QC]).all().all():
+            raise ValueError("Use one complete row per recording with nonnegative QC counts.")
+        return qc.assign(included=True)
     tables = []
     for name, key in FOLDERS.items():
         path = PREP / f"preprocess_{key}" / f"process_stats_{key}.csv"
@@ -30,10 +56,10 @@ def validate(data, columns, expected):
     if data[KEYS + columns].isna().any().any() or data.duplicated(KEYS + columns).any():
         raise ValueError("Incomplete or duplicated recording keys")
     if set(data.Group) != set(FOLDERS) or data.subject.str.strip().eq("").any():
-        raise ValueError("Expected all eight groups and nonempty subject IDs")
+        raise ValueError("Expected the configured groups and nonempty subject IDs")
     if not data.groupby(KEYS).size().eq(expected).all():
         raise ValueError("Incomplete recording profiles")
-    if "Template" in data and not data.Template.eq(f"pooled_k{K}").all():
+    if not PROJECT and "Template" in data and not data.Template.eq(f"pooled_k{K}").all():
         raise ValueError("Wrong pooled solution for this analysis")
 
 

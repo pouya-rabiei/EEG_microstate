@@ -2,7 +2,7 @@
 import numpy as np
 import pandas as pd
 from scipy.stats import t as student
-from config import PUBLIC, K, RUN, RESULTS, PAIRS, PERMUTATIONS, STATES, METRICS
+from config import PROJECT, OPTIONS, TEMPORAL, TRANSITIONS, input_path, PUBLIC, K, RUN, RESULTS, PAIRS, PERMUTATIONS, STATES, METRICS
 from records import temporal, transitions, correct, samples
 
 def assignments(rng,n,m,paired):
@@ -82,48 +82,80 @@ def effect_size(x, y, paired):
 def run(independent=False):
     folder=RESULTS/'independent_eOP' if independent else RESULTS
     folder.mkdir(exist_ok=True)
-    temp=temporal().set_index(['Group','subject','Microstate'])[METRICS].unstack()
-    temp=temp.loc[:,pd.MultiIndex.from_product([METRICS,STATES])]
-    tr=transitions()
-    tr['Transition']=tr.From+'_to_'+tr.To
-    tr=tr.pivot(index=['Group','subject'],columns='Transition',values='TransitionProbability')
-    bank=np.load(RESULTS/f'independent_subject_k{K}_maps_for_TANOVA.npz')
-    maps=pd.concat({g:pd.DataFrame(bank['maps_'+g].reshape(len(bank['subjects_'+g]),-1),
-                                   index=bank['subjects_'+g]) for g in temp.index.levels[0]})
-    assert all(set(f.index)==set(temp.index) for f in (tr,maps))
-    maps=maps.reindex(temp.index)
-    tr=tr.reindex(temp.index)
+    inputs = []
+    if TEMPORAL:
+        temp = temporal().set_index(["Group", "subject", "Microstate"])[METRICS].unstack()
+        inputs.append(temp.loc[:, pd.MultiIndex.from_product([METRICS, STATES])])
+    edge_names = []
+    if TRANSITIONS:
+        tr = transitions().pivot(index=["Group", "subject"], columns=["From", "To"],
+                                 values="TransitionProbability").sort_index(axis=1)
+        edge_names = list(tr.columns)
+        inputs.append(tr)
+    index = inputs[0].index
+    if any(set(frame.index) != set(index) for frame in inputs):
+        raise ValueError("Temporal and transition files must contain the same recordings.")
+    inputs = [frame.reindex(index) for frame in inputs]
+    maps = None
+    if PROJECT:
+        bank_path = RESULTS / "maps.npz" if OPTIONS.get("recordings") else input_path("maps")
+    else:
+        bank_path = RESULTS / f"independent_subject_k{K}_maps_for_TANOVA.npz"
+    if bank_path:
+        with np.load(bank_path) as bank:
+            if PROJECT and "microstates" in bank and list(bank["microstates"].astype(str)) != STATES:
+                raise ValueError("The TANOVA state order does not match the configured states.")
+            chunks = {}
+            for group in index.get_level_values(0).unique():
+                array = bank["maps_" + group]
+                if array.ndim != 3 or array.shape[1] != K:
+                    raise ValueError("Expected maps shaped as recordings x states x channels.")
+                chunks[group] = pd.DataFrame(array.reshape(len(array), -1),
+                                             index=bank["subjects_" + group].astype(str))
+            maps = pd.concat(chunks)
+        if not maps.index.is_unique or set(maps.index) != set(index) or not np.isfinite(maps).all().all():
+            raise ValueError("Check map channels and participant identifiers.")
+        maps = maps.reindex(index)
     topo=[]; edges=[]; post=[]; interactions=[]
     for gi,(g,c,_,pair) in enumerate(PAIRS[:1] if independent else PAIRS):
         paired=pair and not independent
         rng=np.random.default_rng(20261220+gi+10*int(independent))
-        x,y=samples(temp,g,c,paired)
+        x,y=samples(inputs[0],g,c,paired)
         n,m=len(x),len(y)
-        values=np.column_stack([np.vstack(samples(frame,g,c,paired)) for frame in (temp,tr)])
-        scalp=np.vstack(samples(maps,g,c,paired))
+        values=np.column_stack([np.vstack(samples(frame,g,c,paired)) for frame in inputs])
+        if maps is not None:
+            scalp=np.vstack(samples(maps,g,c,paired))
         ts=[]; fs=[]; gs=[]
         for w in assignments(rng,n,m,paired):
             ts.append(t_statistics(w,values,n,m,paired))
-            fs.append(profile_f(w,values[:,:4*K],n,m,paired))
-            gs.append(gmd(w,scalp))
-        t,f,h=map(np.vstack,(ts,fs,gs))
-        pt,pf,ph=p_mc(abs(t)),p_mc(f),p_mc(h)
+            if TEMPORAL:
+                fs.append(profile_f(w,values[:,:4*K],n,m,paired))
+            if maps is not None:
+                gs.append(gmd(w,scalp))
+        t = np.vstack(ts)
+        pt = p_mc(abs(t))
+        if TEMPORAL:
+            f = np.vstack(fs)
+            pf = p_mc(f)
+        if maps is not None:
+            h = np.vstack(gs)
+            ph = p_mc(h)
         a,b=values[:n].mean(0),values[n:].mean(0)
         shared=dict(Comparison=g+'_vs_'+c,Design='Paired' if paired else 'Independent',n_perm=PERMUTATIONS)
         count=dict(Group1=g,Group2=c,n_Group1=n,n_Group2=m)
         def sensitivity_effect(j):
-            if K == 5:
+            if K == 5 and not PROJECT:
                 return {}  # The five-state effects are calculated in effects.py.
             return effect_size(values[:n, j], values[n:, j], paired)
 
-        for j,state in enumerate(STATES):
+        for j,state in enumerate(STATES if maps is not None else []):
             topo.append(dict(**shared,**count,Microstate=state,GMD_obs=h[0,j],r_obs=1-h[0,j]**2/2,p_perm=ph[j]))
-        for j,label in enumerate(tr.columns,4*K):
-            src,dst=label.split('_to_')
+        for j,(src,dst) in enumerate(edge_names,4*K if TEMPORAL else 0):
+            label = f'{src}_to_{dst}'
             edges.append(dict(**shared,**count,From=src,To=dst,Transition=label,
                 mean_Group1=a[j],mean_Group2=b[j],mean_diff_Group1_minus_Group2=a[j]-b[j],
                 t_value=t[0,j],p_value=pt[j],**sensitivity_effect(j)))
-        for i,metric in enumerate(METRICS):
+        for i,metric in enumerate(METRICS if TEMPORAL else []):
             ff=f[0,i]
             interactions.append(dict(**shared,Metric=metric,F=ff,partial_eta2=ff/(ff+(n-1 if paired else n+m-2)),p_value=pf[i]))
             for k,state in enumerate(STATES):
@@ -134,16 +166,19 @@ def run(independent=False):
     for rows,filename,size in [(edges,'transitions',K*(K-1)),
             (post,'NHST_temporal_posthoc',4*K),(interactions,'NHST_temporal_omnibus',4),
             (topo,'TANOVA',K)]:
+        if not rows:
+            continue
         args=('p_perm','p_FDR_within_comparison') if filename=='TANOVA' else ()
-        if K == 5:
+        if K == 5 and not PROJECT:
             filename = {"TANOVA": "TANOVA_independent_subject_k5_GMD_results",
                         "transitions": "NHST_transition_probability_stats_pooled_k5"}.get(filename, filename)
         result = correct(pd.DataFrame(rows), 'Comparison', size, *args)
         result.to_csv(folder / (filename + '.csv'), index=False)
-        if K != 5:
+        if K != 5 and not PROJECT:
             dest = PUBLIC / "independent_eOP" if independent else PUBLIC
             dest.mkdir(exist_ok=True)
             result.to_csv(dest / (filename + '.csv'), index=False)
 if __name__=='__main__':
     run()
-    run(True)
+    if not PROJECT:
+        run(True)

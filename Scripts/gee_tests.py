@@ -2,15 +2,16 @@
 import pandas as pd
 import numpy as np
 from scipy.stats import skew
-from config import PUBLIC, K, NAMES, METRICS, RESULTS, STATES
+from config import PROJECT, OPTIONS, PAIRS, PUBLIC, K, NAMES, METRICS, RESULTS, STATES
 from records import transitions, temporal, QC, correct
 from gee import fit, prepare, contrasts, effects, estimate
 
 def analyze(temporal_outcome):
+    use_qc = not PROJECT or bool(OPTIONS.get('qc'))
     diagnostics=[]
     comparisons, predictors, models = [], [], []
     if temporal_outcome:
-        frame = prepare(temporal(), qc=True)
+        frame = prepare(temporal(), qc=use_qc)
         cells = [(dict(Microstate=s, Metric=m, Scale='Log'),
                   frame[frame.Microstate==s], m) for m in METRICS for s in STATES]
     else:
@@ -22,7 +23,7 @@ def analyze(temporal_outcome):
         base = fit(data, outcome, log=log)
         for row in contrasts(base):
             models.append({**key, **row})
-        if temporal_outcome:
+        if temporal_outcome and use_qc:
             full = fit(data, outcome, log=log, qc=True)
             for adjusted,fit_result in [(False,base),(True,full)]:
                 diagnostics.append(dict(**key,adjusted=adjusted,minimum=data[outcome].min(),
@@ -33,7 +34,7 @@ def analyze(temporal_outcome):
                 predictors.append(dict(**key, predictor=predictor, **estimate(full, vector)))
             for flag, res in [(False,base),(True,full)]:
                 for g,v in effects(res).items():
-                    comparisons.append(dict(**key,Comparison=f'{g} vs {g}-MC',adjusted=flag,**estimate(res,v)))
+                    comparisons.append(dict(**key,Comparison=next(f'{a} vs {b}' for a,b,_,_ in PAIRS if a == g),adjusted=flag,**estimate(res,v)))
     def export(table, filename):
         assert table.N_clusters.nunique()==1 and table.N_rows.nunique()==1
         if temporal_outcome:
@@ -43,12 +44,14 @@ def analyze(temporal_outcome):
         if 'Contrast' in table:
             table=table.rename(columns=dict(beta='estimate_difference_of_differences',CI_low='CI95_low',CI_high='CI95_high'))
         table.to_csv(RESULTS / (filename + ".csv"), index=False)
-        if K != 5:
+        if K != 5 and not PROJECT:
             table.to_csv(PUBLIC / (filename + ".csv"), index=False)
     table = correct(pd.DataFrame(models),'Contrast',4*K if temporal_outcome else K*(K-1))
     if temporal_outcome:
-        pd.DataFrame(diagnostics).to_csv(RESULTS/'residual_log.csv',index=False)
         export(table,'GEE_temporal_across_pair_difference_contrasts')
+        if not use_qc:
+            return
+        pd.DataFrame(diagnostics).to_csv(RESULTS/'residual_log.csv',index=False)
         export(correct(pd.DataFrame(comparisons),['Comparison','adjusted'],4*K),'qc_comparisons')
         export(correct(pd.DataFrame(predictors),'predictor',4*K),'qc_associations')
     else:

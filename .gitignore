@@ -41,3 +41,7 @@ Figures/
 *.h5
 *.sav
 *.html
+project.toml
+output/
+*.gdf
+*.cnt

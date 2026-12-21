@@ -2,7 +2,24 @@
 import os
 from pathlib import Path
 
-ROOT = Path(os.getenv("EEG_PROJECT_ROOT", Path(__file__).resolve().parents[2] / "EEG_microstates_data")).expanduser().resolve()
+import tomllib
+
+# Paths in a project file are relative to that file, wherever it lives.
+PROJECT = os.getenv("EEG_CONFIG")
+OPTIONS = {}
+if PROJECT:
+    project = Path(PROJECT).expanduser().resolve()
+    OPTIONS = tomllib.loads(project.read_text(encoding="utf-8-sig"))
+    ROOT = (project.parent / Path(OPTIONS.get("output", "output")).expanduser()).resolve()
+else:
+    ROOT = Path(os.getenv("EEG_PROJECT_ROOT", Path(__file__).resolve().parents[2] / "EEG_microstates_data")).expanduser().resolve()
+
+
+def input_path(key):
+    value = OPTIONS.get(key)
+    return (project.parent / Path(value).expanduser()).resolve() if value else None
+
+
 FIG = ROOT / "Figures"
 FIG.mkdir(parents=True, exist_ok=True)
 OUT = Path(os.getenv("EEG_RESULTS_DIR", ROOT / "Private_data"))
@@ -26,7 +43,8 @@ if K != 5:
         raise ValueError("The k=4 and k=6 analyses require Run 1.")
     RESULTS = OUT / f"k{K}"
 PUBLIC = ROOT / "Results" / (f"k{K}" if K != 5 else f"Run_{RUN}")
-PUBLIC.mkdir(parents=True, exist_ok=True)
+if not PROJECT:
+    PUBLIC.mkdir(parents=True, exist_ok=True)
 FIGURES = RESULTS / "figures"
 TEMPORAL = RESULTS / "temporal_long_all_for_stats.csv"
 TRANSITIONS = RESULTS / "transition_probability_long.csv"
@@ -147,3 +165,32 @@ def model_dir(key, run=RUN):
 
 def clean_file(key, subject):
     return PREP / f"preprocess_{key}" / subject / f"{subject}_clean_raw.fif"
+
+if PROJECT:
+    RESULTS = PUBLIC = ROOT / "Results"
+    RESULTS.mkdir(exist_ok=True)
+    TEMPORAL = input_path("temporal")
+    TRANSITIONS = input_path("transitions")
+    METADATA = input_path("metadata")
+    PERMUTATIONS = int(OPTIONS.get("permutations", 10000))
+    STATES = [str(x) for x in OPTIONS["states"]]
+    K = len(STATES)
+    if K < 3 or len(set(STATES)) != K or PERMUTATIONS < 1:
+        raise ValueError("Specify at least three different states and a positive permutation count.")
+    PAIRS = []
+    for a, b, design in OPTIONS["comparisons"]:
+        if design not in ("paired", "independent"):
+            raise ValueError("Choose paired or independent for each comparison.")
+        PAIRS.append((a, b, f"{a} vs {b}", design == "paired"))
+    FOLDERS = {g: g for a, b, _, _ in PAIRS for g in (a, b)}
+    if not PAIRS or len(FOLDERS) != 2 * len(PAIRS):
+        raise ValueError("Use a distinct group label for every condition.")
+    NAMES = [a for a, _, _, _ in PAIRS]
+    CONTRASTS = [(b, a) for i, a in enumerate(NAMES) for b in NAMES[i+1:]]
+    if input_path("recordings"):
+        if TEMPORAL or TRANSITIONS:
+            raise ValueError("Supply recordings or existing metrics, not both.")
+        TEMPORAL = RESULTS / "temporal.csv"
+        TRANSITIONS = RESULTS / "transitions.csv"
+    if not TEMPORAL and not TRANSITIONS:
+        raise ValueError("Specify temporal, transitions or recordings in the project file.")
