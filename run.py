@@ -1,58 +1,71 @@
-"""Analyze your dataset or reproduce the EEG microstate study."""
-from pathlib import Path
-import sys,os,subprocess,argparse
+"""Run one EEG microstate analysis. Change the settings in Scripts/config.py."""
 
-def call(script,*args,run=1,k=5):
-    env=dict(os.environ,EEG_RUN=str(run),EEG_K=str(k),PYTHONUTF8='1',
-             OPENBLAS_NUM_THREADS='1',MKL_NUM_THREADS='1',OMP_NUM_THREADS='1',NUMEXPR_NUM_THREADS='1')
-    message = "Analyzing project" if script == "analyze" else f"Running {script} (k={k}, run {run})"
-    print(message, flush=True)
-    subprocess.run([sys.executable,str(Path(__file__).resolve().parent/'Scripts'/(script+'.py')),*args],check=True,env=env)
+import argparse
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+SCRIPTS = Path(__file__).resolve().parent / "Scripts"
+
+
+def run(*scripts):
+    for script in scripts:
+        print(f"Running {script}", flush=True)
+        subprocess.run([sys.executable, str(SCRIPTS / f"{script}.py")], check=True)
+
 
 def main():
-    parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('stage',choices=['analyze','preprocess','cluster','backfit','statistics','figures','reproduce','overview'])
-    parser.add_argument("project", nargs="?", help="TOML file for your own dataset")
-    args=parser.parse_args()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "stage",
+        choices=[
+            "analyze",
+            "preprocess",
+            "cluster",
+            "backfit",
+            "statistics",
+            "figures",
+            "reproduce",
+            "overview",
+        ],
+    )
+    parser.add_argument("project", nargs="?", help="Optional settings file for your own dataset")
+    args = parser.parse_args()
+
+    # Use a single numerical thread per worker during parallel fits.
+    for key in [
+        "OPENBLAS_NUM_THREADS",
+        "MKL_NUM_THREADS",
+        "OMP_NUM_THREADS",
+        "NUMEXPR_NUM_THREADS",
+    ]:
+        os.environ[key] = "1"
+    os.environ["PYTHONUTF8"] = "1"
+
     if args.stage == "analyze":
-        if not args.project:
-            parser.error("Use python run.py analyze path/to/project.toml")
-        os.environ["EEG_CONFIG"] = str(Path(args.project).expanduser().resolve())
-        call("analyze")
+        os.environ["EEG_CONFIG"] = args.project or "custom"
+        run("analyze")
         return
     if args.project:
-        parser.error("A project file is only used with analyze.")
+        parser.error("A settings file can only be used with analyze.")
     os.environ.pop("EEG_CONFIG", None)
-    if args.stage=='preprocess':
-        call('preprocessing')
-    if args.stage=='cluster':
-        for i in range(1,6):
-            for s in ['recording_maps','group_maps','pooled_maps']:
-                call(s,run=i)
-        print('Inspect pooled maps and confirm ORDERS in Scripts/labels.py before backfitting.')
-    if args.stage=='backfit':
-        for i in range(1,6):
-            call('label_maps',run=i)
-            call('subject_topographies',run=i)
-        call('backfit','batch',os.getenv('EEG_JOBS','4'))
-        for i in range(1,6):call('recording_metrics',run=i)
-        call('backfit_run1')
-        for k in (4,6):
-            call('topographies',k=k)
-            call('collect',k=k)
-    if args.stage in ('statistics','reproduce'):
-        for s in ['stability','balance']:call(s)
-        for i in range(1,6):
-            call('permutation_tests',run=i)
-            call('gee_tests',run=i)
-        for k in (4,6):
-            for s in ['permutation_tests','gee_tests']:
-                call(s,k=k)
-    if args.stage in ('figures','reproduce'):
-        for i in range(1,6):call('diagnostics',run=i)
-        for s in ['effects','summarize','maps','main_figure_2','main_heatmaps','export_tiff']:call(s)
-    if args.stage=='overview':
-        call('fig1_data')
-        call('fig1_overview')
 
-if __name__=='__main__':main()
+    # Study pipeline. Stop after clustering so pooled labels can be assigned by hand.
+    if args.stage == "preprocess":
+        run("preprocessing")
+    if args.stage == "cluster":
+        run("recording_maps", "group_maps", "pooled_maps")
+        print("Review pooled maps and set K and MAP_ORDER in Scripts/config.py.")
+    if args.stage == "backfit":
+        run("label_maps", "subject_topographies", "backfit", "recording_metrics")
+    if args.stage in ("statistics", "reproduce"):
+        run("permutation_tests", "gee_tests", "balance", "summarize")
+    if args.stage in ("figures", "reproduce"):
+        run("diagnostics", "effects", "main_figure_2", "main_heatmaps", "export_tiff")
+    if args.stage == "overview":
+        run("fig1_data", "fig1_overview")
+
+
+if __name__ == "__main__":
+    main()

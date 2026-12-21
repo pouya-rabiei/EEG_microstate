@@ -1,30 +1,34 @@
 # EEG microstates
 
-Analyze preprocessed EEG recordings or existing microstate measurements. You can keep your own file names, folder structure and group labels.
+One run fits, labels and backfits a pooled microstate solution. The default is **k = 5**.
 
-## Use your own data
+## Quick start
 
-1. Install Python 3.14 and Git, then run `python -m pip install -r requirements.txt`.
-2. Copy [project.example.toml](project.example.toml) beside your data and name it `project.toml`.
-3. Edit the paths, state labels, comparisons and column names. See [input examples](DATA.md).
-4. Run this command from the repository folder.
+Install Python 3.14 and Git. From this folder, run `python -m pip install -r requirements.txt`.
+
+Open [Scripts/config.py](Scripts/config.py) and set `DATA_DIR`, `K`, group comparisons and column names. Choose one input in `OPTIONS`.
+
+- **Preprocessed EEG** — set `recordings` to a file listing participant, group and EEG file path. Remove `temporal`. Use the same EEG channels across recordings.
+- **Existing measurements** — set `temporal` and/or `transitions`. Use one row per participant, group and state or directed transition. CSV, TSV and Excel are supported.
 
 ```bash
-python run.py analyze "path/to/project.toml"
+python run.py analyze
 ```
 
-Results and figures go to the output folder you specified. Each project describes one dataset and one state count. Use separate output folders for different runs or state counts.
+Use matching participant IDs for paired comparisons. For across-pair GEE, supply two or more comparisons and metadata with participant, group, Subject_Model, Age and Sex. Results and plots appear in `output` under your data folder.
 
-## What the code does
+## Original study
 
-| Script | Purpose |
+Use the study's BIDS recordings in `RAW` and participant metadata in `Private_data/demographic_data_all_groups.csv`. The scripts run in this order.
+
+| Command | Step |
 | --- | --- |
-| [records.py](Scripts/records.py) | Read measurements, match paired IDs and check for missing data |
-| [recording_inputs.py](Scripts/recording_inputs.py) | Fit maps and backfit preprocessed EEG |
-| [permutation_tests.py](Scripts/permutation_tests.py) | Compare temporal measures, transitions and available maps |
-| [gee_tests.py](Scripts/gee_tests.py) | Compare effects across pairs when participant metadata are available |
-| [dataset_plots.py](Scripts/dataset_plots.py) | Draw box plots and separate heatmaps for the available analyses |
+| `python run.py preprocess` | Clean EEG and record QC |
+| `python run.py cluster` | Fit recording, group and pooled maps |
+| `python run.py backfit` | Apply manual labels and calculate recording measures |
+| `python run.py statistics` | Run 10,000-permutation tests, GEE, QC and balanced sampling |
+| `python run.py figures` | Draw topographies, heatmaps and supplementary plots |
 
-## Reproduce the paper
+**Before backfitting**, inspect the pooled maps. Set `MAP_ORDER` to their zero-based indices in A, B, C… order. The published order applies only to the original five-state fit. To analyze another k, change `K` and `MAP_ORDER` and repeat from backfitting in a separate working copy of the data.
 
-Run the stages in the order shown in [the paper workflow](PAPER.md) for preprocessing, five runs, sensitivity analyses and the four individual heatmaps. [summarize.py](Scripts/summarize.py) collects the paper’s results across runs. You can skip it for your own dataset.
+The [transition](Scripts/transition_heatmap.py), [transition GEE](Scripts/transition_gee_heatmap.py), [temporal](Scripts/temporal_heatmap.py) and [temporal GEE](Scripts/temporal_gee_heatmap.py) heatmaps also run individually. Inkscape enables TIFF export. For the original Figure 1, set `EEG_ILLUSTRATIONS` and `EEG_EXAMPLE_SUBJECT` before running `python run.py overview`.

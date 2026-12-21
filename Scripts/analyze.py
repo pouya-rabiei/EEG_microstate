@@ -1,13 +1,15 @@
 """Analyze one user-defined dataset, independently of the manuscript layout."""
-from config import FIG, METADATA, OPTIONS, PAIRS, RESULTS, TEMPORAL, TRANSITIONS
-import permutation_tests
+
 import gee_tests
+import permutation_tests
+from config import FIG, METADATA, OPTIONS, PAIRS, RESULTS, TEMPORAL, TRANSITIONS
 from dataset_plots import draw
 
 
 def main():
     if OPTIONS.get("recordings"):
         from recording_inputs import extract
+
         extract()
     permutation_tests.run()
     if METADATA and len(PAIRS) < 2:

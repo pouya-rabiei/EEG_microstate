@@ -1,19 +1,28 @@
 """Fit a new dataset from clean, continuous EEG files listed in a manifest."""
+
 from collections import defaultdict
 from pathlib import Path
 
 import mne
 import numpy as np
 import pandas as pd
+from clustering import select_k_by_gev_elbow
+from config import (
+    FOLDERS,
+    METRICS,
+    OPTIONS,
+    RESULTS,
+    STATES,
+    TEMPORAL,
+    TRANSITIONS,
+    K,
+    input_path,
+)
 from pycrostates.cluster import ModKMeans
 from pycrostates.io import ChData
 from pycrostates.preprocessing import extract_gfp_peaks
-from scipy.optimize import linear_sum_assignment
-
-from clustering import select_k_by_gev_elbow
-from config import (FOLDERS, K, METRICS, OPTIONS, RESULTS, STATES, TEMPORAL,
-                    TRANSITIONS, input_path)
 from records import read
+from scipy.optimize import linear_sum_assignment
 
 
 def load(path, channels=None):
@@ -32,8 +41,7 @@ def load(path, channels=None):
 
 
 def fit(data, info, k, seed):
-    model = ModKMeans(n_clusters=k, n_init=100, max_iter=1000,
-                      tol=1e-6, random_state=seed)
+    model = ModKMeans(n_clusters=k, n_init=100, max_iter=1000, tol=1e-6, random_state=seed)
     model.fit(ChData(data, info), n_jobs=1)
     return model
 
@@ -68,7 +76,9 @@ def extract():
         paths.append(path)
         with load(path, channels) as raw:
             channels, info = raw.ch_names.copy(), raw.info.copy()
-            peaks = extract_gfp_peaks(raw, min_peak_distance=2, reject_by_annotation=True).get_data()
+            peaks = extract_gfp_peaks(
+                raw, min_peak_distance=2, reject_by_annotation=True
+            ).get_data()
         rng = np.random.default_rng(seed)
         peaks = peaks[:, rng.choice(peaks.shape[1], min(1000, peaks.shape[1]), replace=False)]
         fits = {k: fit(peaks, info, k, seed) for k in range(3, max(8, K) + 1)}
@@ -87,28 +97,52 @@ def extract():
         inputs = [x for x, g in zip(selected, records.Group) if g == group]
         model = fit(np.vstack(inputs).T, info, K, seed)
         group_maps.append(align(reference, model.cluster_centers_))
-    np.savez_compressed(RESULTS / "templates.npz", original=original, pooled=reference,
-                        channels=channels, states=STATES, groups=list(FOLDERS), maps=group_maps)
+    np.savez_compressed(
+        RESULTS / "templates.npz",
+        original=original,
+        pooled=reference,
+        channels=channels,
+        states=STATES,
+        groups=list(FOLDERS),
+        maps=group_maps,
+    )
 
     rows, edges = [], []
     bank = defaultdict(list)
     for record, path, maps in zip(records.itertuples(index=False), paths, individual):
         with load(path, channels) as raw:
-            seg = pooled.predict(raw, min_corr=.5, factor=5, half_window_size=3,
-                                 min_segment_length=5, reject_by_annotation=True, reject_edges=True)
+            seg = pooled.predict(
+                raw,
+                min_corr=0.5,
+                factor=5,
+                half_window_size=3,
+                min_segment_length=5,
+                reject_by_annotation=True,
+                reject_edges=True,
+            )
             metrics = seg.compute_parameters()
             matrix = seg.compute_transition_matrix(stat="probability", ignore_repetitions=True)
         group, subject = record.Group, record.subject
         bank["subjects_" + group].append(subject)
         bank["maps_" + group].append(align(reference, maps))
         for i, a in enumerate(STATES):
-            values = [metrics[a + "_" + field] * scale for field, scale in
-                      [("gev", 1), ("meandurs", 1000), ("occurrences", 1), ("timecov", 100)]]
+            values = [
+                metrics[a + "_" + field] * scale
+                for field, scale in [
+                    ("gev", 1),
+                    ("meandurs", 1000),
+                    ("occurrences", 1),
+                    ("timecov", 100),
+                ]
+            ]
             rows.append([group, subject, a, *values])
             for j, b in enumerate(STATES):
                 if i != j:
                     edges.append([group, subject, a, b, matrix[i, j]])
     np.savez_compressed(RESULTS / "maps.npz", **bank, microstates=STATES, channels=channels)
-    pd.DataFrame(rows, columns=["Group", "subject", "Microstate", *METRICS]).to_csv(TEMPORAL, index=False)
+    pd.DataFrame(rows, columns=["Group", "subject", "Microstate", *METRICS]).to_csv(
+        TEMPORAL, index=False
+    )
     pd.DataFrame(edges, columns=["Group", "subject", "From", "To", "TransitionProbability"]).to_csv(
-        TRANSITIONS, index=False)
+        TRANSITIONS, index=False
+    )

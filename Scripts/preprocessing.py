@@ -1,22 +1,41 @@
 """Process all eligible BIDS recordings and collect per-recording QC."""
+
 import traceback
 
 import mne
 import numpy as np
 import pandas as pd
+from config import GROUPS, JOBS, PREP, ROOT
 from joblib import Parallel, delayed
 from mne.preprocessing import ICA, annotate_amplitude
 from mne_bids import BIDSPath, read_raw_bids
 from mne_icalabel import label_components
 from pyprep.find_noisy_channels import NoisyChannels
 
-from config import GROUPS, JOBS, PREP, ROOT
-
 COMMON_DROP_CHANNELS = [
-    "HEOG", "VEOG", "HEOGL", "ECG", "GSR", "HEOGR", "VEOGL", "VEOGR",
-    "GSR", "ECG", "LE", "RE", "Ne", "Ma",
-    "DIN1", "RSTR", "STRT", "t001", "t002", "t003",
-    "t004", "t005", "END+"
+    "HEOG",
+    "VEOG",
+    "HEOGL",
+    "ECG",
+    "GSR",
+    "HEOGR",
+    "VEOGL",
+    "VEOGR",
+    "GSR",
+    "ECG",
+    "LE",
+    "RE",
+    "Ne",
+    "Ma",
+    "DIN1",
+    "RSTR",
+    "STRT",
+    "t001",
+    "t002",
+    "t003",
+    "t004",
+    "t005",
+    "END+",
 ]
 
 PROCESS_COLUMNS = [
@@ -48,13 +67,9 @@ def crop_recording(raw, group_info):
             raise ValueError(f"Missing crop trigger {group_info['crop_trigger']}")
         trigger_idx = hits[0]
 
-        start_sec = float(
-            raw.annotations.onset[trigger_idx] - raw.first_time
-        )
+        start_sec = float(raw.annotations.onset[trigger_idx] - raw.first_time)
 
-    available_duration = (
-        raw.times[-1] - start_sec
-    )
+    available_duration = raw.times[-1] - start_sec
 
     if available_duration > 300:
         end_sec = start_sec + 300
@@ -65,6 +80,7 @@ def crop_recording(raw, group_info):
         tmin=start_sec,
         tmax=end_sec,
     )
+
 
 def all_subjects_have_iz(sub_ids, group_info, datapath):
     """Return True only when Iz exists in every subject of the group."""
@@ -81,6 +97,8 @@ def all_subjects_have_iz(sub_ids, group_info, datapath):
             return False
     return True
 
+
+# %% Clean one recording and save preprocessing measures
 def preprocess_subject(sub_id, group_key, group_info, datapath, derivpath, keep_iz):
     """Preprocess one subject and return one row of processing statistics."""
     sub_out = derivpath / sub_id
@@ -97,9 +115,7 @@ def preprocess_subject(sub_id, group_key, group_info, datapath, derivpath, keep_
     raw = read_raw_bids(bids_path=bids_path, verbose="ERROR")
     raw = crop_recording(raw, group_info)
 
-    drop_channels = COMMON_DROP_CHANNELS + group_info.get(
-        "additional_drop_channels", []
-    )
+    drop_channels = COMMON_DROP_CHANNELS + group_info.get("additional_drop_channels", [])
 
     if not keep_iz:
         drop_channels.append("Iz")
@@ -118,25 +134,13 @@ def preprocess_subject(sub_id, group_key, group_info, datapath, derivpath, keep_
 
     # PyPREP bad-channel detection
     noisy_detector = NoisyChannels(raw)
-    noisy_detector.find_all_bads(
-        ransac=True
-    )
+    noisy_detector.find_all_bads(ransac=True)
 
-    raw.info["bads"] = sorted(
-        set(
-            raw.info["bads"]
-            + noisy_detector.get_bads()
-        )
-    )
+    raw.info["bads"] = sorted(set(raw.info["bads"] + noisy_detector.get_bads()))
 
-    stats = {
-        column: np.nan
-        for column in PROCESS_COLUMNS
-    }
+    stats = {column: np.nan for column in PROCESS_COLUMNS}
 
-    stats["n_bad_chans"] = len(
-        raw.info["bads"]
-    )
+    stats["n_bad_chans"] = len(raw.info["bads"])
 
     # Restore the original FCz reference channel
     if "FCz" not in raw.ch_names:
@@ -197,11 +201,13 @@ def preprocess_subject(sub_id, group_key, group_info, datapath, derivpath, keep_
         method="iclabel",
     )
 
-    ica_df = pd.DataFrame({
-        "component": np.arange(len(ica_labels["labels"])),
-        "label": ica_labels["labels"],
-        "probability": ica_labels["y_pred_proba"],
-    })
+    ica_df = pd.DataFrame(
+        {
+            "component": np.arange(len(ica_labels["labels"])),
+            "label": ica_labels["labels"],
+            "probability": ica_labels["y_pred_proba"],
+        }
+    )
 
     artifact_classes = {
         "muscle artifact",
@@ -213,7 +219,7 @@ def preprocess_subject(sub_id, group_key, group_info, datapath, derivpath, keep_
 
     ica_df["rejected"] = (
         ica_df["label"].isin(artifact_classes)
-        & (ica_df["probability"] > 0.80) # based on DISCOVER-EEG
+        & (ica_df["probability"] > 0.80)  # based on DISCOVER-EEG
     )
 
     ica.exclude = ica_df.loc[
@@ -232,9 +238,7 @@ def preprocess_subject(sub_id, group_key, group_info, datapath, derivpath, keep_
     }
 
     for label, column in label_to_column.items():
-        stats[column] = int(
-            ((ica_df["label"] == label) & ica_df["rejected"]).sum()
-        )
+        stats[column] = int(((ica_df["label"] == label) & ica_df["rejected"]).sum())
     ica.apply(raw, verbose="ERROR")
 
     stats["n_interp_bads"] = len(raw.info["bads"])
@@ -263,6 +267,7 @@ def preprocess_subject(sub_id, group_key, group_info, datapath, derivpath, keep_
 
     return stats
 
+
 def process_one_subject(
     sub_id,
     group_key,
@@ -274,10 +279,7 @@ def process_one_subject(
     """Run one subject and return its statistics or an error."""
 
     try:
-        print(
-            f"Processing "
-            f"{group_info['display_name']} - {sub_id}"
-        )
+        print(f"Processing {group_info['display_name']} - {sub_id}")
 
         stats = preprocess_subject(
             sub_id,
@@ -297,6 +299,7 @@ def process_one_subject(
             traceback.format_exc(),
         )
 
+
 def preprocess_group(group_key, group_info):
     """Run preprocessing for every subject in one group."""
     datapath = ROOT / "RAW" / group_info["data_folder"]
@@ -304,9 +307,7 @@ def preprocess_group(group_key, group_info):
     derivpath.mkdir(parents=True, exist_ok=True)
 
     sub_ids = sorted(
-        path.name
-        for path in datapath.iterdir()
-        if path.is_dir() and path.name.startswith("sub-")
+        path.name for path in datapath.iterdir() if path.is_dir() and path.name.startswith("sub-")
     )
 
     if not sub_ids:
@@ -325,10 +326,10 @@ def preprocess_group(group_key, group_info):
 
     log_file = derivpath / "preprocessing_log.txt"
 
-    print("==="* 10)
+    print("===" * 10)
     print(f"\nStarting group: {group_info['display_name']}")
     print(f"Number of subjects: {len(sub_ids)}")
-    print("==="* 10)
+    print("===" * 10)
 
     results = Parallel(
         n_jobs=JOBS,
@@ -345,33 +346,25 @@ def preprocess_group(group_key, group_info):
         for sub_id in sub_ids
     )
     for sub_id, stats, error_text in results:
-
         if error_text is None:
             process_stats.loc[sub_id] = stats
 
         else:
-            print(
-                f"ERROR in "
-                f"{group_info['display_name']} - {sub_id}"
-            )
+            print(f"ERROR in {group_info['display_name']} - {sub_id}")
 
             with log_file.open(
                 "a",
                 encoding="utf-8",
             ) as file:
-                file.write(
-                    f"\n=== {sub_id} ===\n"
-                )
+                file.write(f"\n=== {sub_id} ===\n")
                 file.write(error_text)
 
-    process_stats.to_csv(
-        derivpath
-        / f"process_stats_{group_key}.csv"
-    )
+    process_stats.to_csv(derivpath / f"process_stats_{group_key}.csv")
 
     print(f"Finished group: {group_info['display_name']}")
 
     return process_stats
+
 
 def run_all_groups():
     """Run the same preprocessing workflow for all eight groups."""

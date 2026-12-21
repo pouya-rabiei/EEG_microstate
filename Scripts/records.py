@@ -1,9 +1,20 @@
 """Consistent inclusion, pairing and data checks for saved recording tables."""
+
 import numpy as np
 import pandas as pd
+from config import (
+    FOLDERS,
+    METRICS,
+    OPTIONS,
+    PREP,
+    PROJECT,
+    STATES,
+    TEMPORAL,
+    TRANSITIONS,
+    K,
+    input_path,
+)
 from statsmodels.stats.multitest import multipletests
-
-from config import OPTIONS, PROJECT, input_path, FOLDERS, K, METRICS, PREP, STATES, TEMPORAL, TRANSITIONS
 
 KEYS = ["Group", "subject"]
 QC = ["n_bad_chans", "n_removed_icas_total"]
@@ -14,8 +25,11 @@ def read(path):
         return pd.read_csv(path, dtype={"subject": str, "Subject_Model": str})
     # Metrics generated from EEG already use the internal names and comma delimiter.
     if OPTIONS.get("recordings") and path in (TEMPORAL, TRANSITIONS):
-        return pd.read_csv(path, dtype={"Group": str, "subject": str, "Microstate": str,
-                                        "From": str, "To": str}, keep_default_na=False)
+        return pd.read_csv(
+            path,
+            dtype={"Group": str, "subject": str, "Microstate": str, "From": str, "To": str},
+            keep_default_na=False,
+        )
     aliases = OPTIONS.get("columns", {})
     if path.suffix.lower() == ".xlsx":
         data = pd.read_excel(path, dtype=str, keep_default_na=False)
@@ -37,16 +51,25 @@ def read(path):
 def quality():
     if PROJECT:
         qc = read(input_path("qc"))[KEYS + QC].copy()
-        if qc.duplicated(KEYS).any() or (qc[QC] < 0).any().any() or not np.isfinite(qc[QC]).all().all():
+        if (
+            qc.duplicated(KEYS).any()
+            or (qc[QC] < 0).any().any()
+            or not np.isfinite(qc[QC]).all().all()
+        ):
             raise ValueError("Use one complete row per recording with nonnegative QC counts.")
         return qc.assign(included=True)
     tables = []
     for name, key in FOLDERS.items():
         path = PREP / f"preprocess_{key}" / f"process_stats_{key}.csv"
         data = read(path)[["subject", *QC]].copy()
-        if (data.empty or data.isna().any().any() or data.subject.duplicated().any()
-                or not data.subject.str.fullmatch(r"sub-[a-zA-Z0-9]+").all()
-                or not np.isfinite(data[QC]).all().all() or (data[QC] < 0).any().any()):
+        if (
+            data.empty
+            or data.isna().any().any()
+            or data.subject.duplicated().any()
+            or not data.subject.str.fullmatch(r"sub-[a-zA-Z0-9]+").all()
+            or not np.isfinite(data[QC]).all().all()
+            or (data[QC] < 0).any().any()
+        ):
             raise ValueError(f"Check missing, duplicate or invalid QC records in {path}")
         tables.append(data.assign(Group=name, included=data.n_bad_chans.le(10)))
     return pd.concat(tables, ignore_index=True)
@@ -68,8 +91,11 @@ def temporal(path=TEMPORAL):
     validate(data, ["Microstate"], K)
     if set(data.Microstate) != set(STATES) or not np.isfinite(data[METRICS]).all().all():
         raise ValueError("Invalid microstate labels or nonfinite temporal outcomes")
-    if ((data[METRICS] < 0).any().any() or data[METRICS[0]].gt(1).any()
-            or data[METRICS[3]].gt(100).any()):
+    if (
+        (data[METRICS] < 0).any().any()
+        or data[METRICS[0]].gt(1).any()
+        or data[METRICS[3]].gt(100).any()
+    ):
         raise ValueError("Check temporal units and ranges")
     return data[KEYS + ["Microstate", *METRICS]].copy()
 
@@ -78,8 +104,12 @@ def transitions(path=TRANSITIONS):
     data = read(path)
     validate(data, ["From", "To"], K * (K - 1))
     p = data.TransitionProbability
-    if (not p.between(0, 1).all() or data.From.eq(data.To).any()
-            or set(data.From) != set(STATES) or set(data.To) != set(STATES)):
+    if (
+        not p.between(0, 1).all()
+        or data.From.eq(data.To).any()
+        or set(data.From) != set(STATES)
+        or set(data.To) != set(STATES)
+    ):
         raise ValueError("Invalid non-self transitions")
     sums = data.groupby(KEYS + ["From"]).TransitionProbability.sum()
     if not np.allclose(sums, 1, atol=1e-6):

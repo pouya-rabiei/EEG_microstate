@@ -45,3 +45,4 @@ project.toml
 output/
 *.gdf
 *.cnt
+/data/
