@@ -1,34 +1,49 @@
 # EEG microstates
 
-One run fits, labels and backfits a pooled microstate solution. The default is **k = 5**.
+One run, one pooled model. The study uses **k = 5**, 10,000 permutations and log GEE for temporal measures. Transition GEE uses probabilities.
 
-## Quick start
+## Use your own data
 
-Install Python 3.14 and Git. From this folder, run `python -m pip install -r requirements.txt`.
+Install Python 3.14 and Git. From the repository folder, run `python -m pip install -r requirements.txt`.
 
-Open [Scripts/config.py](Scripts/config.py) and set `DATA_DIR`, `K`, group comparisons and column names. Choose one input in `OPTIONS`.
+Set `DATA_DIR`, `K`, group comparisons and column names in [config.py](config.py). Choose one input in `OPTIONS`, then run `python run.py analyze`.
 
-- **Preprocessed EEG** — set `recordings` to a file listing participant, group and EEG file path. Remove `temporal`. Use the same EEG channels across recordings.
-- **Existing measurements** — set `temporal` and/or `transitions`. Use one row per participant, group and state or directed transition. CSV, TSV and Excel are supported.
+- **Preprocessed EEG** — set `recordings` to a list of participant, group and file path. Remove `temporal`. Use matching EEG channels.
+- **Existing measurements** — supply `temporal` and/or `transitions` as CSV, TSV or Excel. Use one row per participant, group and state or directed transition.
 
-```bash
-python run.py analyze
-```
+Use matching participant IDs for paired conditions. Across-pair GEE requires at least two comparisons and metadata with participant, group, Subject_Model, Age and Sex. Outputs go to `output/Results` and `output/Figures`.
 
-Use matching participant IDs for paired comparisons. For across-pair GEE, supply two or more comparisons and metadata with participant, group, Subject_Model, Age and Sex. Results and plots appear in `output` under your data folder.
+## Run individual scripts
+
+The [Scripts](Scripts) folder follows the study workflow. For example, run `python run.py 14` for transition statistics and `python run.py 15` for the heatmap. You can also use `python -m Scripts.14_transition_statistics`.
+
+| Steps | Analysis |
+| --- | --- |
+| 01–03 | Preprocessing, quality statistics and plots |
+| 04–06 | Subject, group and pooled microstates |
+| 07–09 | Balanced sampling, GEV curves and manual labels |
+| 10–12 | TANOVA, topographies and map dissimilarity |
+| 13 | Backfitting and recording measures |
+| 14–15 | Transition permutation tests and heatmap |
+| 16–17 | Temporal permutation tests and heatmap |
+| 18–19 | Transition GEE and heatmap |
+| 20–21 | Temporal GEE and heatmap |
+| 22–23 | Preprocessing-adjusted GEE and plots |
+| 24–26 | Distributions, box plots, bootstrap intervals and combined heatmaps |
+| 27–28 | Optional clinical inputs and study summaries |
+| 29–30 | Study overview using the original artwork and example recording |
 
 ## Original study
 
-Use the study's BIDS recordings in `RAW` and participant metadata in `Private_data/demographic_data_all_groups.csv`. The scripts run in this order.
+Use the BIDS folders under `RAW` and metadata in `Private_data/demographic_data_all_groups.csv`. Run the stages in order.
 
-| Command | Step |
-| --- | --- |
-| `python run.py preprocess` | Clean EEG and record QC |
-| `python run.py cluster` | Fit recording, group and pooled maps |
-| `python run.py backfit` | Apply manual labels and calculate recording measures |
-| `python run.py statistics` | Run 10,000-permutation tests, GEE, QC and balanced sampling |
-| `python run.py figures` | Draw topographies, heatmaps and supplementary plots |
+```bash
+python run.py preprocess
+python run.py cluster
+# Inspect the pooled maps and set K and MAP_ORDER in config.py.
+python run.py backfit
+python run.py statistics
+python run.py figures
+```
 
-**Before backfitting**, inspect the pooled maps. Set `MAP_ORDER` to their zero-based indices in A, B, C… order. The published order applies only to the original five-state fit. To analyze another k, change `K` and `MAP_ORDER` and repeat from backfitting in a separate working copy of the data.
-
-The [transition](Scripts/transition_heatmap.py), [transition GEE](Scripts/transition_gee_heatmap.py), [temporal](Scripts/temporal_heatmap.py) and [temporal GEE](Scripts/temporal_gee_heatmap.py) heatmaps also run individually. Inkscape enables TIFF export. For the original Figure 1, set `EEG_ILLUSTRATIONS` and `EEG_EXAMPLE_SUBJECT` before running `python run.py overview`.
+`MAP_ORDER` lists the original zero-based cluster indices in A, B, C… order. The supplied order applies only to the study fit. Use a separate data folder for a different solution. Inkscape enables TIFF export for Figures 3 and 4.
