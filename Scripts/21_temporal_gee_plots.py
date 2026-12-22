@@ -1,45 +1,27 @@
-"""Figure 4B. GEE contrasts for log-transformed temporal outcomes."""
+"""Figure 7. Ratios of pain-to-control geometric mean ratios from temporal GEE."""
 
-from config import PROJECT, K
-from heatmap_style import Figure, contrasts, label, metrics, names, read, states
+import pandas as pd
 
-
-def draw(fig):
-    data = read("GEE_temporal_across_pair_difference_contrasts")
-    data = data[data.Scale == "Log"]
-    fig.header(1, 452, "Across-pain-type differences in temporal microstate metrics", 24.5)
-    labels = [label(c) for c in contrasts]
-    for i, metric in enumerate(metrics):
-        rows = data[data.Metric == metric]
-        matrix = rows.pivot(
-            index="Contrast", columns="Microstate", values=["z_value", "p_corrected"]
-        )
-        z = matrix["z_value"].loc[contrasts, states].to_numpy()
-        q = matrix["p_corrected"].loc[contrasts, states].to_numpy()
-        fig.matrix(
-            i,
-            187 + 335 * i,
-            531,
-            60,
-            50,
-            names[i],
-            labels,
-            z,
-            q,
-            19,
-            22,
-            16.3,
-            (18, "Difference-of-differences contrast") if i == 0 else None,
-            i == 0,
-        )
-    fig.bar(1511, 537, 288, 20, 17)
+from config import CONTRASTS, PROJECT, RESULTS
+from temporal_plots import display, forest, save
 
 
-if __name__ == "__main__" and (K != 5 or PROJECT):
-    from plotting import draw as flexible_heatmap
+def main():
+    path = RESULTS / "GEE_temporal_across_pair_difference_contrasts.csv"
+    data = pd.read_csv(path, dtype={"Microstate": str}, keep_default_na=False)
+    # The GEE export already exponentiates the log contrasts and Wald limits.
+    data = data.loc[data.Scale == "Log"].rename(
+        columns={"exp_beta": "estimate", "exp_low": "low", "exp_high": "high"}
+    )
+    series = []
+    for a, b in CONTRASTS:
+        rows = data[data.Contrast == f"{a}_minus_{b}_difference"]
+        series.append((f"{display(a)} / {display(b)}", rows.set_index(["Metric", "Microstate"])))
+    ticks = [[.7, .85, 1, 1.3, 1.7], [.9, .95, 1, 1.05], [.85, 1, 1.15, 1.3], [.8, 1, 1.2, 1.35]]
+    bounds = [(.65, 1.90), (.89, 1.076), (.79, 1.35), (.74, 1.405)]
+    title = "Temporal GEE contrasts" if PROJECT else "Across-pain-type differences in temporal microstate metrics"
+    save(forest(series, title, ticks, bounds, ratio=True), "Fig7")
 
-    flexible_heatmap(temporal=True, gee=True, include_boxes=False)
-elif __name__ == "__main__":
-    fig = Figure(4, 1600, 900)
-    draw(fig)
-    fig.save("B")
+
+if __name__ == "__main__":
+    main()

@@ -1,4 +1,4 @@
-"""Shared SVG styling for the four heatmap panels."""
+"""Shared SVG styling for the two transition heatmap panels."""
 
 import matplotlib as mpl
 import numpy as np
@@ -28,10 +28,6 @@ def label(x):
     )
 
 
-metrics = ["GEV (proportion)", "Mean Duration (ms)", "Occurrence (per s)", "Time Coverage (%)"]
-names = ["GEV", "Mean duration", "Occurrence", "Time coverage"]
-
-
 class Figure:
     def __init__(self, n, w, h):
         self.n = n
@@ -39,7 +35,7 @@ class Figure:
             "{" + ns + "}svg", nsmap={None: ns}, width=str(w), height=str(h), viewBox=f"0 0 {w} {h}"
         )
         self.defs = et.SubElement(self.root, "defs")
-        self.cmap = mpl.colormaps["RdBu_r" if n == 3 else "BrBG_r"]
+        self.cmap = mpl.colormaps["RdBu_r"]
         self.rect(self.root, 0, 0, w, h, "white")
 
     def group(self, parent, key):
@@ -117,7 +113,7 @@ class Figure:
         self.text(g, x + cw * 2.5, y - 19, title, titlefs, True)
         for j, state in enumerate(states):
             self.text(g, x + cw * (j + 0.5), y + h + 13, state, tickfs, True)
-        self.text(g, x + cw * 2.5, y + h + 37, "To" if self.n == 3 else "Microstate", tickfs + 1)
+        self.text(g, x + cw * 2.5, y + h + 37, "To", tickfs + 1)
         if ylab:
             self.text(g, ylab[0], y + h / 2, ylab[1], tickfs + 1, angle=-90)
         edge = self.group(g, f"cells-{self.part}-{idx + 1}")
@@ -170,7 +166,7 @@ class Figure:
     def save(self, panel=""):
         if panel:
             # Crop the standalone SVG to the same panel bounds as the manuscript.
-            top, bottom = {3: (421, 1270), 4: (420, 900)}[self.n]
+            top, bottom = 421, 1270
             y, height = (0, top) if panel == "A" else (top, bottom - top)
             self.root.set("viewBox", f"0 {y} {self.root.get('width')} {height}")
             self.root.set("height", str(height))

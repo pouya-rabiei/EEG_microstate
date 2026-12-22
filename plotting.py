@@ -1,4 +1,4 @@
-"""Heatmaps and box plots sized to the supplied groups and states."""
+"""Transition heatmaps and box plots sized to the supplied groups and states."""
 
 import matplotlib
 
@@ -48,14 +48,13 @@ def boxes():
         save(fig, ["GEV", "duration", "occurrence", "coverage"][i] + "_boxplots")
 
 
-def draw(temporal, gee, include_boxes=True):
-    kind = "temporal" if temporal else "transition"
+def transition_heatmap(gee):
     if gee:
-        filename = f"GEE_{kind}_across_pair_difference_contrasts"
+        filename = "GEE_transition_across_pair_difference_contrasts"
         panels = [(f"{a}_minus_{b}_difference", f"{a} − {b}") for a, b in CONTRASTS]
     else:
-        filename = "NHST_temporal_posthoc" if temporal else "transitions"
-        if not temporal and not PROJECT:
+        filename = "transitions"
+        if not PROJECT:
             filename = f"NHST_transition_probability_stats_pooled_k{K}"
         panels = [(f"{a}_vs_{b}", title) for a, b, title, _ in PAIRS]
     results = pd.read_csv(
@@ -64,7 +63,7 @@ def draw(temporal, gee, include_boxes=True):
         keep_default_na=False,
     )
     column = "Contrast" if gee else "Comparison"
-    rows, cols, order = ("Metric", "Microstate", METRICS) if temporal else ("From", "To", STATES)
+    rows, cols, order = "From", "To", STATES
     statistic = "z_value" if gee else "t_value"
     qname = "p_corrected" if "p_corrected" in results else "p_FDR_within20"
     limit = 4 if gee else 6
@@ -84,7 +83,7 @@ def draw(temporal, gee, include_boxes=True):
         sns.heatmap(
             values,
             ax=ax,
-            cmap="BrBG_r" if temporal else "RdBu_r",
+            cmap="RdBu_r",
             vmin=-limit,
             vmax=limit,
             annot=annotations,
@@ -93,9 +92,7 @@ def draw(temporal, gee, include_boxes=True):
             cbar_kws={"label": "GEE z" if gee else "t statistic"},
         )
         ax.set_title(title)
-    save(fig, kind + ("_gee" if gee else "") + "_heatmap")
-    if include_boxes and temporal and not gee:
-        boxes()
+    save(fig, "transition" + ("_gee" if gee else "") + "_heatmap")
 
 
 def grid(data, row, order, statistic, title, name, q="p_corrected"):

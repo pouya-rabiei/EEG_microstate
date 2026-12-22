@@ -37,9 +37,9 @@ def draw(fig):
 
 
 if __name__ == "__main__" and (K != 5 or PROJECT):
-    from plotting import draw as flexible_heatmap
+    from plotting import transition_heatmap
 
-    flexible_heatmap(temporal=False, gee=False, include_boxes=False)
+    transition_heatmap(gee=False)
 elif __name__ == "__main__":
     fig = Figure(3, 1330, 1270)
     draw(fig)

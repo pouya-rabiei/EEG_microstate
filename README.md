@@ -25,11 +25,13 @@ The [Scripts](Scripts) folder follows the study workflow. For example, run `pyth
 | 10–12 | TANOVA, topographies and map dissimilarity |
 | 13 | Backfitting and recording measures |
 | 14–15 | Transition permutation tests and heatmap |
-| 16–17 | Temporal permutation tests and heatmap |
+| 16–17 | Temporal permutation tests and pain–control differences (Fig. 4) |
 | 18–19 | Transition GEE and heatmap |
-| 20–21 | Temporal GEE and heatmap |
+| 20–21 | Temporal GEE and ratios of geometric mean ratios (Fig. 7) |
 | 22–23 | Preprocessing-adjusted GEE and plots |
-| 24–26 | Distributions, box plots, bootstrap intervals and combined heatmaps |
+| 24 | Distributions and box plots |
+| 25 | Paired observations and changes for A, C and D (Fig. 5) |
+| 26 | Combined transition heatmaps (Fig. 3) |
 | 27–28 | Optional clinical inputs and study summaries |
 | 29–30 | Study overview using the original artwork and example recording |
 
@@ -46,4 +48,6 @@ python run.py statistics
 python run.py figures
 ```
 
-`MAP_ORDER` lists the original zero-based cluster indices in A, B, C… order. The supplied order applies only to the study fit. Use a separate data folder for a different solution. Inkscape enables TIFF export for Figures 3 and 4.
+`MAP_ORDER` lists the original zero-based cluster indices in A, B, C… order. The supplied order applies only to the study fit. Use a separate data folder for a different solution. Inkscape enables TIFF export for Figure 3.
+
+With study statistics already saved, run steps 17, 25 and 21 for Figures 4, 5 and 7. Each saves SVG, PDF, PNG and 600 dpi TIFF under `Figures/`. Steps 17 and 25 use 10,000 bootstrap samples. Step 21 uses GEE Wald intervals. For custom paired comparisons, set `paired_states` in `OPTIONS` to select the states shown.

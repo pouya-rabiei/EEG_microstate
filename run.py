@@ -16,7 +16,7 @@ STAGES = {
     "cluster": [4, 5, 6, 8],
     "backfit": [9, 13],
     "statistics": [2, 7, 10, 14, 16, 18, 20, 22, 28],
-    "figures": [3, 8, 11, 12, 23, 24, 25, 26],
+    "figures": [3, 8, 11, 12, 17, 21, 23, 24, 25, 26],
     "overview": [29, 30],
 }
 
@@ -24,7 +24,7 @@ STAGES = {
 def analyze():
     """Run only the tests supported by the supplied recordings or measurements."""
     from config import FIG, METADATA, OPTIONS, PAIRS, RESULTS, TEMPORAL, TRANSITIONS
-    from plotting import draw
+    from plotting import boxes, transition_heatmap
     from records import temporal, transitions
 
     def step(number):
@@ -48,16 +48,19 @@ def analyze():
     gee = METADATA is not None and len(PAIRS) >= 2
     if TRANSITIONS:
         step(14)
-        draw(temporal=False, gee=False)
+        transition_heatmap(gee=False)
         if gee:
             step(18)
-            draw(temporal=False, gee=True)
+            transition_heatmap(gee=True)
     if TEMPORAL:
         step(16)
-        draw(temporal=True, gee=False)
+        step(17)
+        if any(paired for _, _, _, paired in PAIRS):
+            step(25)
+        boxes()
         if gee:
             step(20)
-            draw(temporal=True, gee=True)
+            step(21)
             if OPTIONS.get("qc"):
                 step(22)
                 step(23)
