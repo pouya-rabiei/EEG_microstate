@@ -1,7 +1,7 @@
 """Summarize quality and exclusions across all eight groups."""
 
 from config import OUT, PUBLIC
-from records import QC, quality
+from functions.records import QC, quality
 
 
 def main():

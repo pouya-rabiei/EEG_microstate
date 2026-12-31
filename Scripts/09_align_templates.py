@@ -10,7 +10,7 @@ import pandas as pd
 from pycrostates.cluster.utils import optimize_order
 from tqdm import tqdm
 
-from clustering import INPUT_GROUP_NAMES, group_directory, load_pooled_model
+from functions.clustering import INPUT_GROUP_NAMES, group_directory, load_pooled_model
 from config import FOLDERS, MAP_ORDER, RESULTS, RUN_DIR, STATES, K, groupdir
 
 

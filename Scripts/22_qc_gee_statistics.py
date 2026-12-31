@@ -5,8 +5,8 @@ import pandas as pd
 from scipy.stats import skew
 
 from config import METRICS, PAIRS, PUBLIC, RESULTS, STATES, K
-from gee import effects, estimate, export, fit, prepare
-from records import QC, correct, temporal
+from functions.gee import effects, estimate, export, fit, prepare
+from functions.records import QC, correct, temporal
 
 
 def main():

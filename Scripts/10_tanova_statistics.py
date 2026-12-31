@@ -4,7 +4,7 @@ import numpy as np
 import pandas as pd
 
 from config import FOLDERS, OPTIONS, PROJECT, RESULTS, STATES, K, input_path
-from permutations import comparisons, p_mc, save
+from functions.permutations import comparisons, p_mc, save
 
 
 def gmd(weights, maps):

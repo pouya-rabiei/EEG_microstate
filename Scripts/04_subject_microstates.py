@@ -13,7 +13,7 @@ from pycrostates.io import ChData
 from pycrostates.preprocessing import extract_gfp_peaks
 from tqdm.auto import tqdm
 
-from clustering import (
+from functions.clustering import (
     GEV_ELBOW_THRESHOLD,
     INPUT_GROUP_NAMES,
     K_RANGE,

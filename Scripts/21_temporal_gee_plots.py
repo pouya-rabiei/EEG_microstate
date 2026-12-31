@@ -3,7 +3,7 @@
 import pandas as pd
 
 from config import CONTRASTS, PROJECT, RESULTS
-from temporal_plots import display, forest, save
+from functions.temporal_plots import display, forest, save
 
 
 def main():

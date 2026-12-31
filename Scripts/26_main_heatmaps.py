@@ -9,7 +9,7 @@ from pathlib import Path
 from PIL import Image
 
 from config import FIG, K
-from heatmap_style import Figure
+from functions.heatmap_style import Figure
 
 
 def render_tiff():
@@ -30,7 +30,7 @@ def render_tiff():
 
 def main():
     if K != 5:
-        from plotting import transition_heatmap
+        from functions.plotting import transition_heatmap
 
         transition_heatmap(gee=False)
         transition_heatmap(gee=True)

@@ -3,8 +3,8 @@
 import numpy as np
 
 from config import PROJECT, K
-from permutations import comparisons, effect_size, p_mc, save, t_statistics
-from records import transitions
+from functions.permutations import comparisons, effect_size, p_mc, save, t_statistics
+from functions.records import transitions
 
 
 def run(independent=False):

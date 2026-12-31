@@ -5,7 +5,7 @@ from matplotlib.lines import Line2D
 from matplotlib.ticker import MaxNLocator
 
 from config import METRICS, OPTIONS, PAIRS, PROJECT, STATES
-from temporal_plots import BLUE, GRAY, LABELS, intervals, new_figure, save
+from functions.temporal_plots import BLUE, GRAY, LABELS, intervals, new_figure, save
 
 # Match the same scale across all states within each outcome.
 LEVELS = [(0, .50), (50, 115), (0, 6.2), (0, 60)]

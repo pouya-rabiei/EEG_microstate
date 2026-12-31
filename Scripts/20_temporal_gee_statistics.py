@@ -3,8 +3,8 @@
 import pandas as pd
 
 from config import METRICS, STATES, K
-from gee import contrasts, export, fit, prepare
-from records import correct, temporal
+from functions.gee import contrasts, export, fit, prepare
+from functions.records import correct, temporal
 
 
 def main():

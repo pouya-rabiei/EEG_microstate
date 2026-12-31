@@ -24,14 +24,14 @@ STAGES = {
 def analyze():
     """Run only the tests supported by the supplied recordings or measurements."""
     from config import FIG, METADATA, OPTIONS, PAIRS, RESULTS, TEMPORAL, TRANSITIONS
-    from plotting import boxes, transition_heatmap
-    from records import temporal, transitions
+    from functions.plotting import boxes, transition_heatmap
+    from functions.records import temporal, transitions
 
     def step(number):
         import_module(STEPS[number]).main()
 
     if OPTIONS.get("recordings"):
-        from recording_inputs import extract
+        from functions.recording_inputs import extract
 
         extract()
 

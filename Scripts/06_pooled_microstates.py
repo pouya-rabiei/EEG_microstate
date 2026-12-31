@@ -11,7 +11,7 @@ from joblib import Parallel, delayed
 from pycrostates.io import ChData
 from tqdm.auto import tqdm
 
-from clustering import (
+from functions.clustering import (
     GEV_ELBOW_THRESHOLD,
     K_RANGE,
     fit_microstate_seed,

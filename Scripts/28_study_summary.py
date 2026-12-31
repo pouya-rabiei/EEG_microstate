@@ -3,7 +3,7 @@
 import pandas as pd
 
 from config import FOLDERS, METADATA, OUT, PUBLIC, RESULTS, RUN_DIR, K
-from records import KEYS, quality, read
+from functions.records import KEYS, quality, read
 
 
 def save(df, key):

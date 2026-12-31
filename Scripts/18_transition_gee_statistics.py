@@ -3,8 +3,8 @@
 import pandas as pd
 
 from config import K
-from gee import contrasts, export, fit, prepare
-from records import correct, transitions
+from functions.gee import contrasts, export, fit, prepare
+from functions.records import correct, transitions
 
 
 def main():

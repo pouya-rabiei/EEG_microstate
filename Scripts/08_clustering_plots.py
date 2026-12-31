@@ -3,9 +3,9 @@
 import matplotlib.pyplot as plt
 import pandas as pd
 
-from clustering import group_directory, group_list
+from functions.clustering import group_directory, group_list
 from config import RUN_DIR
-from plotting import save
+from functions.plotting import save
 
 
 def main():

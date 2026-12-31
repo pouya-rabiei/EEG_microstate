@@ -1,7 +1,7 @@
 """Figure 3B. GEE contrasts for transition probabilities."""
 
 from config import PROJECT, K
-from heatmap_style import Figure, contrasts, label, read, states
+from functions.heatmap_style import Figure, contrasts, label, read, states
 
 
 def draw(fig):
@@ -32,7 +32,7 @@ def draw(fig):
 
 
 if __name__ == "__main__" and (K != 5 or PROJECT):
-    from plotting import transition_heatmap
+    from functions.plotting import transition_heatmap
 
     transition_heatmap(gee=True)
 elif __name__ == "__main__":

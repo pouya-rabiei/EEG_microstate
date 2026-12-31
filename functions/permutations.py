@@ -5,7 +5,7 @@ import pandas as pd
 from scipy.stats import t as student
 
 from config import PAIRS, PERMUTATIONS, PUBLIC, RESULTS
-from records import correct, samples
+from functions.records import correct, samples
 
 
 def assignments(rng, n, m, paired):

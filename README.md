@@ -15,7 +15,7 @@ Use matching participant IDs for paired conditions. Across-pair GEE requires at 
 
 ## Run individual scripts
 
-The [Scripts](Scripts) folder follows the study workflow. For example, run `python run.py 14` for transition statistics and `python run.py 15` for the heatmap. You can also use `python -m Scripts.14_transition_statistics`.
+The numbered scripts in [Scripts](Scripts) import shared code from [functions](functions) automatically. Run commands from the repository root. For example, run `python run.py 14` for transition statistics and `python run.py 15` for the heatmap. You can also use `python -m Scripts.14_transition_statistics`.
 
 | Steps | Analysis |
 | --- | --- |

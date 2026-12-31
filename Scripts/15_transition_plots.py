@@ -1,7 +1,7 @@
 """Figure 3A. Transition probabilities, pain versus control."""
 
 from config import PROJECT, K
-from heatmap_style import Figure, label, pairs, read, states
+from functions.heatmap_style import Figure, label, pairs, read, states
 
 
 def draw(fig):
@@ -37,7 +37,7 @@ def draw(fig):
 
 
 if __name__ == "__main__" and (K != 5 or PROJECT):
-    from plotting import transition_heatmap
+    from functions.plotting import transition_heatmap
 
     transition_heatmap(gee=False)
 elif __name__ == "__main__":

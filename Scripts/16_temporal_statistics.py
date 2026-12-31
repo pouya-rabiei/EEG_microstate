@@ -4,8 +4,8 @@ import numpy as np
 import pandas as pd
 
 from config import METRICS, PROJECT, STATES, K
-from permutations import comparisons, effect_size, p_mc, save, t_statistics
-from records import temporal
+from functions.permutations import comparisons, effect_size, p_mc, save, t_statistics
+from functions.records import temporal
 
 
 def profile_f(weights, values, n, m, paired):

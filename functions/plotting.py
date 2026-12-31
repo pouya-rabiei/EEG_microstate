@@ -9,7 +9,7 @@ import pandas as pd
 import seaborn as sns
 
 from config import CONTRASTS, FIG, METRICS, PAIRS, PROJECT, RESULTS, STATES, K
-from records import temporal as read_temporal
+from functions.records import temporal as read_temporal
 
 plt.rcParams["svg.fonttype"] = "none"
 

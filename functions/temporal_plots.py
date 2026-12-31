@@ -11,7 +11,7 @@ from matplotlib.ticker import NullLocator, MaxNLocator
 from PIL import Image
 
 from config import FIG, METRICS, PAIRS, PROJECT, RESULTS, STATES
-from records import samples, temporal
+from functions.records import samples, temporal
 
 BLUE = "#184FA3"
 GRAY = "#465567"

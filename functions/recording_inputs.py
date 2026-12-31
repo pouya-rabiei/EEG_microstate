@@ -11,7 +11,7 @@ from pycrostates.io import ChData
 from pycrostates.preprocessing import extract_gfp_peaks
 from scipy.optimize import linear_sum_assignment
 
-from clustering import select_k_by_gev_elbow
+from functions.clustering import select_k_by_gev_elbow
 from config import (
     FOLDERS,
     METRICS,
@@ -23,7 +23,7 @@ from config import (
     K,
     input_path,
 )
-from records import read
+from functions.records import read
 
 
 def load(path, channels=None):

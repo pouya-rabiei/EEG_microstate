@@ -3,7 +3,7 @@
 import pandas as pd
 
 from config import PAIRS, PROJECT, PUBLIC
-from temporal_plots import forest, intervals, save
+from functions.temporal_plots import forest, intervals, save
 
 
 def main():

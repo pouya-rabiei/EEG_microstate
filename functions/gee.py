@@ -6,7 +6,7 @@ import statsmodels.api as sm
 from patsy import build_design_matrices
 
 from config import CONTRASTS, METADATA, NAMES, PAIRS, PROJECT, PUBLIC, RESULTS
-from records import KEYS, QC, quality, read
+from functions.records import KEYS, QC, quality, read
 
 
 def prepare(data, qc=False, metadata=METADATA):

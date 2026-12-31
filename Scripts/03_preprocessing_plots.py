@@ -5,8 +5,8 @@ import pandas as pd
 import seaborn as sns
 
 from config import FOLDERS, OUT
-from plotting import save
-from records import QC
+from functions.plotting import save
+from functions.records import QC
 
 
 def main():

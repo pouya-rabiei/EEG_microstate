@@ -3,7 +3,7 @@
 import pandas as pd
 
 from config import PAIRS, PROJECT, RESULTS, K
-from plotting import grid
+from functions.plotting import grid
 
 
 def main():
