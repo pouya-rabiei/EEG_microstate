@@ -32,8 +32,7 @@ The numbered scripts in [Scripts](Scripts) import shared code from [functions](f
 | 24 | Distributions and box plots |
 | 25 | Paired observations and changes for A, C and D (Fig. 5) |
 | 26 | Combined transition heatmaps (Fig. 3) |
-| 27–28 | Optional clinical inputs and study summaries |
-| 29–30 | Study overview using the original artwork and example recording |
+| 28 | Participants, pooled map counts and unlabeled EEG percentages by group (`Results/study_summary.csv`) |
 
 ## Original study
 
